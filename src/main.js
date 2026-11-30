@@ -11099,25 +11099,111 @@ function InvoicingSection() {
 // The card a renter saved through Stripe (card_on_file.sql in fleetr-infra):
 // held at pickup for the estimate plus the company's deposit, charged at
 // close. The Worker does the Stripe side; a failure lands in Needs you.
-async function chargeCardOnFile(agreementId) {
+// The charge at close, with the Worker's own answer (Nov 30): what was
+// captured from the hold, charged beyond it, released, or still owing. A
+// refusal that is not a decline (no card, cards off, nothing owing) is quiet.
+// The answer used to be thrown away: stripeCall threw on ok: false, so the
+// reason was lost and every quiet refusal showed the alert.
+const CARD_CHARGE_QUIET = /^(no_card|not_connected|nothing_owing|charges_off|cards_off|demo|not_closed|not_found)$/;
+async function cardChargeAnswer(agreementId) {
   try {
-    return await stripeCall("card-charge", { agreementId });
+    const out = await stripeCallAnswer("card-charge", { agreementId });
+    if (!out.ok && CARD_CHARGE_QUIET.test(String(out.reason || ""))) return { ...out, quiet: true };
+    return out;
   } catch (e) {
-    const msg = String(e.message || "");
-    if (/no_card|not_connected|nothing_owing|charges_off|cards_off|demo|not_closed/.test(msg)) return { ok: false, quiet: true };
-    appAlert("The card on file could not be charged. It is in Needs you, and the payment link below still works.", { title: "Card not charged" });
-    return { ok: false };
+    return { ok: false, unknown: true };
   }
 }
-function CardOnFilePanel({ resCode, agreementId, status }) {
-  const el = React.createElement;
+async function chargeCardOnFile(agreementId) {
+  const out = await cardChargeAnswer(agreementId);
+  if (!out.ok && !out.quiet) appAlert("The card on file could not be charged. It is in Needs you, and the payment link below still works.", { title: "Card not charged" });
+  return out;
+}
+// "Visa ending 4242", from a saved card or a payment's brand and last four.
+function cardName(brand, last4) {
+  const b = String(brand || "").trim();
+  const name = b ? (b.toLowerCase() === "amex" ? "Amex" : b[0].toUpperCase() + b.slice(1)) : "Card";
+  return last4 ? `${name} ending ${last4}` : name;
+}
+// What Complete close will do with the card (Nov 30), said before it is done:
+// the customer's share owing is captured from the hold and the rest of the
+// hold released, or the whole hold captured and the difference charged to
+// the same card. Null with no hold and no card that will be charged: the
+// close then says what it always said.
+//   owes: the customer's share still owing; hold: the held hold, if any;
+//   card: the saved card; cardPayments: the company takes cards; closes: the
+//   close lands on Closed (Close Pending waits for the rest of the close).
+function closeCardPlan({ owes, hold, card, cardPayments, closes }) {
+  const money = (n) => staffMoney(Math.round(Number(n) * 100) / 100);
+  const due = Math.max(0, Math.round((Number(owes) || 0) * 100) / 100);
+  const held = hold ? Math.round((Number(hold.amount) || 0) * 100) / 100 : 0;
+  const name = cardName(card && card.brand, card && card.last4);
+  if (hold && held > 0) {
+    if (!closes) return `The ${money(held)} hold on ${name} stays on. The final total is charged from it once this rental is closed.`;
+    if (due <= 0) return `Nothing is owing: the ${money(held)} hold on ${name} will be released.`;
+    if (due <= held) return held - due >= 0.005
+      ? `${money(due)} will be charged to ${name} and ${money(held - due)} released.`
+      : `${money(due)} will be charged to ${name} from the hold.`;
+    return `${money(due)} will be charged to ${name}: the ${money(held)} hold, and ${money(due - held)} more to the same card.`;
+  }
+  if (card && card.last4 && cardPayments && due > 0) {
+    return closes ? `${money(due)} will be charged to ${name}.` : `${money(due)} will be charged to ${name} once this rental is closed.`;
+  }
+  return null;
+}
+// What the close did with the card, from the Worker's answer, for the done
+// screen: { text, bad, owing }. Null when nothing was tried.
+function closeCardDone(out) {
+  if (!out || out.quiet) return null;
+  const money = (n) => staffMoney(Math.round(Number(n) * 100) / 100);
+  const name = cardName(out.brand, out.last4);
+  if (out.unknown) return { bad: true, owing: 0,
+    text: "The card charge could not be confirmed. Check Charges & payments on the reservation before charging the card again." };
+  if (out.ok && out.released === true) return { bad: false, owing: 0, text: "Nothing was owing, so the card hold was released." };
+  if (out.ok) return { bad: false, owing: 0, text: Number(out.captured) > 0
+    ? `${money(out.charged)} charged to ${name}${Number(out.rest) > 0 ? ` (${money(out.captured)} from the hold, ${money(out.rest)} more to the card)` : ""}${Number(out.released) > 0 ? ` and ${money(out.released)} released` : ""}.`
+    : `${money(out.charged)} charged to ${name}.` };
+  const owing = Math.max(0, Number(out.owing) || 0);
+  return { bad: true, owing, text: out.reason === "rest_declined"
+    ? `${money(out.captured)} was charged from the hold, but ${name} was declined for the other ${money(owing)}. It is in Needs you. ${money(owing)} is still owing: send the renter a payment link.`
+    : `${name} was declined${owing > 0 ? ` for ${money(owing)}` : ""}. It is in Needs you. ${owing > 0 ? `${money(owing)} is still owing: send the renter a payment link.` : ""}`.trim() };
+}
+// A Stripe payment's line in the payments list (Nov 30): one captured from a
+// card hold or charged to the saved card says so; one paid through a link
+// is paid online, as before. holds: card_on_file_for's, with their intents.
+function stripePaymentLabel(p, holds) {
+  const h = (holds || []).find((x) => x.paymentIntentId && x.paymentIntentId === p.stripePaymentIntent);
+  if (h && h.status === "captured") return `${cardName(p.cardBrand, p.last4)}, charged from card hold`;
+  if (h && h.status === "charged") return `${cardName(p.cardBrand, p.last4)}, charged to card on file`;
+  return p.last4 ? `Card ending in ${p.last4}, paid online` : "Card, paid online";
+}
+// The saved card and its holds for a reservation, and whether the company
+// takes cards, read together; reload after anything charges it.
+function useCardOnFile(resCode) {
   const [info, setInfo] = React.useState(null);
+  const [tick, setTick] = React.useState(0);
+  React.useEffect(() => {
+    let live = true;
+    if (!resCode) { setInfo(null); return undefined; }
+    Promise.all([supabase.rpc("card_on_file_for", { p_res_code: resCode }), supabase.rpc("my_card_settings")]).then(([c, set]) => {
+      if (!live) return;
+      const d = c && c.data && c.data.ok ? c.data : { ok: false };
+      const cp = set && set.data ? set.data.cardPayments : false;
+      setInfo({ ...d, cardPayments: cp === true || cp === "true" });
+    }, () => { if (live) setInfo({ ok: false }); });
+    return () => { live = false; };
+  }, [resCode, tick]);
+  const reload = React.useCallback(() => setTick((n) => n + 1), []);
+  return [info, reload];
+}
+// Nov 30: the page reads the card (useCardOnFile), for the payments list's
+// labels too, and onCharged has it read the payments again, so Paid, Balance
+// owing and the list change as soon as a charge or capture is made.
+function CardOnFilePanel({ info, reload, agreementId, status, onCharged }) {
+  const el = React.createElement;
   const [busy, setBusy] = React.useState("");
   const [msg, setMsg] = React.useState("");
-  const load = React.useCallback(() => {
-    supabase.rpc("card_on_file_for", { p_res_code: resCode }).then(({ data }) => setInfo(data && data.ok ? data : { ok: false }));
-  }, [resCode]);
-  React.useEffect(() => { if (resCode) load(); }, [resCode, load]);
+  const load = reload;
   if (!info || !info.ok) return null;
   const c = info.card;
   const holds = (info.holds || []).filter((h) => !agreementId || h.agreementId === agreementId);
@@ -11128,11 +11214,13 @@ function CardOnFilePanel({ resCode, agreementId, status }) {
   const run = async (key, route) => {
     setBusy(key); setMsg("");
     try {
-      const out = await stripeCall(route, { agreementId });
+      const out = await stripeCallAnswer(route, { agreementId });
       setMsg(route === "card-hold" ? (out.ok ? `Held ${money(out.amount)}.` : "The hold did not go through. It is in Needs you.")
-        : out.ok ? (out.released ? "Nothing owing: the hold was released." : `Charged ${money(out.charged)}.`) : "The card could not be charged. It is in Needs you.");
+        : out.ok ? (out.released ? "Nothing owing: the hold was released." : `Charged ${money(out.charged)}.`)
+        : (closeCardDone(out) || {}).text || "The card could not be charged. It is in Needs you.");
     } catch (e) { setMsg("That did not work. Try again, or send the payment link."); }
     setBusy(""); load();
+    if (onCharged) onCharged();
   };
   if (!c && !holds.length) return el("div", { className: "cardOnFile cardOnFile--none" }, el(Icon, { name: "card", size: 18 }),
     el("span", null, "No card saved. The renter can save one when they check in on their phone."));
@@ -11164,6 +11252,21 @@ async function stripeCall(route, body) {
   });
   const data = await res.json().catch(() => null);
   if (!res.ok || !data || !data.ok) throw new Error((data && (data.message || data.error)) || "The payment service could not be reached.");
+  return data;
+}
+// The same call, answered as the Worker answered: an ok: false with its
+// reason (a decline, what is still owing) comes back rather than thrown.
+// Thrown only when the Worker could not be reached or refused the call.
+async function stripeCallAnswer(route, body) {
+  const session = supabase.auth.session();
+  if (!session?.access_token) throw new Error("Your session has ended. Sign in again.");
+  const res = await fetch(`${CLAUDE_API_URL}/stripe/${route}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "authorization": `Bearer ${session.access_token}` },
+    body: JSON.stringify(body || {}),
+  });
+  const data = await res.json().catch(() => null);
+  if (!data || (!res.ok && data.ok !== false)) throw new Error("The payment service could not be reached.");
   return data;
 }
 
@@ -18875,6 +18978,11 @@ function useOpenRentalRows({ includeSelfReturns = false } = {}) {
           pickupDate: res.date || "",
           pickupMileage:  ra.mileage ?? null,
           odometerOnFile: vehicle?.currentOdometer ?? null,
+          // What the renter entered at their return in the check-in app
+          // (complete_return), which fills Close rental's readings. They were
+          // never put on the row, so the step never filled (Nov 30).
+          returnMileage:   ra.returnMileage ?? null,
+          returnFuelLevel: ra.returnFuelLevel || null,
           // Carried on the row so the flow does not have to re-derive it, and
           // so the screens can say which kind of return they are handling.
           // customer_return says so on its own. close_pending with the vehicle
@@ -19112,7 +19220,7 @@ async function pendingPickupRefusal(rentalAgreementId, fleet, messageFor) {
 // total, then what has been paid and what is still owing, as the closing
 // invoice has them (chargeTotals). A balance owing is said plainly before
 // Complete Close.
-function CloseChargesSummary({ charges }) {
+function CloseChargesSummary({ charges, card, closes }) {
   const el = React.createElement;
   const money = (n) => staffMoney(Math.round(n * 100) / 100);
   const row = (label, value, opts = {}) => el("div", { key: opts.key || label, className: `closeCharges__row${opts.strong ? " closeCharges__row--strong" : ""}` },
@@ -19130,6 +19238,9 @@ function CloseChargesSummary({ charges }) {
     : `${chargeLabelShown(it.label)} \u00b7 ${it.qty}${unit(it)} \u00d7 ${rateDayMoney(Number(it.amount))}`);
   const due = dueDate ? new Date(`${dueDate}T12:00:00`).toLocaleDateString("en-CA", { month: "short", day: "numeric" }) : "";
   const retail = billToCategory === "Retail";
+  const customerOwes = retail ? owingAll : Math.max(0, totals.customerBalance);
+  const billToOwes = retail ? 0 : Math.max(0, totals.billToBalance);
+  const cardPlan = card && card.ok ? closeCardPlan({ owes: customerOwes, hold: card.hold, card: card.card, cardPayments: card.cardPayments, closes }) : null;
   return el("div", { className: "closeCharges" },
     el("h3", { className: "closeCharges__title" }, "Final charges"),
     shown.length === 0 && el("p", { className: "closeRentalHint" }, "No charges on this rental."),
@@ -19147,7 +19258,12 @@ function CloseChargesSummary({ charges }) {
     !retail && row("Bill-to owes", money(Math.max(0, totals.billToBalance))),
     !retail && row("Customer owes", money(Math.max(0, totals.customerBalance))),
     row("Balance owing", money(owingAll), { strong: true }),
-    owingAll > 0 && el("div", { className: "closeRentalWarning", style: { marginTop: 10 } },
+    // Nov 30: with a hold or a saved card, what Complete close will do with
+    // it, in dollars; without, what it always said.
+    cardPlan && el("div", { className: "closeRentalNotice", role: "status", style: { marginTop: 10 } }, cardPlan),
+    cardPlan && billToOwes > 0 && el("div", { className: "closeRentalWarning", style: { marginTop: 10 } },
+      `${money(billToOwes)} owed by the bill-to is not charged to the card: record it under Charges & payments, or send the bill-to a payment link.`),
+    !cardPlan && owingAll > 0 && el("div", { className: "closeRentalWarning", style: { marginTop: 10 } },
       `${money(owingAll)} is still owing on this rental. Completing the close does not take payment: record it under Charges & payments on the reservation.`));
 }
 
@@ -19337,6 +19453,12 @@ function CloseRentalPage() {
     lineItems: closeCharges?.lines, payments: closeCharges?.payments, salesTaxes: closeCharges?.salesTaxes, billToCategory: closeCharges?.billToCategory,
   }, { enabled: !!closeCharges });
   const closeChargesShown = closeCharges && closeTotals ? { ...closeCharges, totals: closeTotals } : null;
+  // The card on file and this rental's hold (Nov 30), for what Complete
+  // close will charge, and then charges.
+  const [closeCardInfo] = useCardOnFile(final ? ra?.resCode || null : null);
+  const closeCard = closeCardInfo && closeCardInfo.ok ? {
+    ...closeCardInfo, hold: (closeCardInfo.holds || []).find((h) => h.status === "held" && h.agreementId === ra?.id) || null,
+  } : null;
 
   // Complete Close waits for the final charges and, on a fuel shortage, the
   // fuel rate: a quick press used to close with the pickup's charge lines and
@@ -19519,6 +19641,22 @@ function CloseRentalPage() {
           setFleet((prev) => prev.map((v) => (v.id === vehicle.id ? { ...v, ...patch } : v)));
         }
 
+        // Nov 30: closed, the card is charged now, as part of the close: the
+        // hold captured for the final total and the rest released, or all of
+        // it captured and the difference charged to the same card. It used to
+        // wait for the Worker's 30-minute run. Then the payments are read
+        // again, so the reservation shows them at once.
+        let card = null;
+        if (agreementOutcome.status === "closed") {
+          card = await cardChargeAnswer(ra.id);
+          if (card && !card.quiet) {
+            const fresh = await supabase.from("rental_agreements").select("payments").eq("id", ra.id).limit(1).then(oneOrNone);
+            if (fresh?.data && Array.isArray(fresh.data.payments)) {
+              setRentalAgreements((prev) => prev.map((x) => (x.id === ra.id ? { ...x, payments: fresh.data.payments } : x)));
+            }
+          }
+        }
+
         clearPhotos();
         setDone({
           resCode:       ra.resCode || null,
@@ -19541,6 +19679,8 @@ function CloseRentalPage() {
           photosTaken:   final.photos.length,
           photosUploaded: upload.paths.length,
           photosFailed:  upload.failures.length,
+          card:          closeCardDone(card),
+          agreementId:   ra.id,
         });
       } finally {
         setBusy(false);
@@ -19593,6 +19733,9 @@ function CloseRentalPage() {
       done.photosTaken > 0 && line("Damage photos uploaded", `${done.photosUploaded} of ${done.photosTaken}`),
       done.photosFailed > 0 && React.createElement("div", { className: "closeRentalWarning" },
         `${done.photosFailed} photo${done.photosFailed === 1 ? "" : "s"} could not be uploaded. Photograph the damage again from the vehicle's page.`),
+      done.card && React.createElement("div", { className: done.card.bad ? "closeRentalWarning" : "closeRentalNotice", role: "status" }, done.card.text),
+      done.card && done.card.owing > 0 && done.agreementId && React.createElement(StripePayLink, {
+        agreementId: done.agreementId, unsaved: false, retail: true, owes: { Customer: done.card.owing }, saveLines: null, billToName: "", notYet: null }),
       React.createElement("div", { className: "closeRentalActions" },
         React.createElement("button", { type: "button", className: "resModalCancel", onClick: () => { setDone(null); resetFlow(); } }, "Close another rental"),
         React.createElement("button", { type: "button", className: "resModalSubmit", onClick: () => navigate("/dashboard") }, "Back to Home")
@@ -19642,7 +19785,7 @@ function CloseRentalPage() {
           "region needs a fuel price. It will have to be entered by hand on Gas Collections."),
       vehicle && line("Vehicle moves to", sentenceStatus(vehicleStatus.status)),
       vehicle && vehicleStatus.forced && React.createElement("div", { className: "closeRentalWarning" }, vehicleStatus.message),
-      React.createElement(CloseChargesSummary, { charges: closeChargesShown }),
+      React.createElement(CloseChargesSummary, { charges: closeChargesShown, card: closeCard, closes: agreementOutcome.status === "closed" }),
       refusal && React.createElement("div", { className: "closeRentalWarning" }, refusal),
       React.createElement("div", { className: "closeRentalActions" },
         React.createElement("button", {
@@ -20733,10 +20876,22 @@ function StripePayLink({ agreementId, unsaved, retail, owes, saveLines, billToNa
     el(FieldError, { text: error }));
 }
 
+// When a returned rental came back, "Mon, Nov 30, 2:15 PM" on the branch's
+// clock, or "" when the time cannot be read.
+function returnedFact(value, timeZone) {
+  const d = value ? new Date(value) : null;
+  if (!d || Number.isNaN(d.getTime())) return "";
+  const show = (tz) => `${d.toLocaleDateString("en-CA", { timeZone: tz, weekday: "short", month: "short", day: "numeric" })}, ${d.toLocaleTimeString("en-US", { timeZone: tz, hour: "numeric", minute: "2-digit", hour12: true })}`;
+  try { return show(timeZone || DEFAULT_BRANCH_TIME_ZONE); } catch (_) { return show(DEFAULT_BRANCH_TIME_ZONE); }
+}
+
 // The customer page's facts strip: when and where the car goes out and
 // comes back, which car, and how to reach the renter.
 function CustomerFacts({ record, ra }) {
   const el = React.createElement;
+  // Nov 30: once returned, when it actually came back, on the branch's
+  // clock, with the scheduled return under it.
+  const timeZone = useBranchTimeZone(ra?.locationId || record?.locationId || null);
   if (!record) return null;
   const day = (iso) => { const d = isoToDate(iso); return d ? d.toLocaleDateString("en-CA", { weekday: "short", month: "short", day: "numeric" }) : ""; };
   const out = pickupTime12(record), back = pickupTime12({ time: record.returnTime, pickupMeridiem: record.returnMeridiem });
@@ -20747,7 +20902,9 @@ function CustomerFacts({ record, ra }) {
     sub ? el("span", { className: "custFacts__sub" }, sub) : null);
   return el("div", { className: "custFacts" },
     fact("Pickup", [day(record.date), out].filter(Boolean).join(", "), record.location || ""),
-    fact("Return", [day(record.returnDate), back].filter(Boolean).join(", "), ra?.returnedAt ? "Returned" : ""),
+    ra?.returnedAt && returnedFact(ra.returnedAt, timeZone)
+      ? fact("Returned", returnedFact(ra.returnedAt, timeZone), `Due ${[day(record.returnDate), back].filter(Boolean).join(", ")}`)
+      : fact("Return", [day(record.returnDate), back].filter(Boolean).join(", "), ""),
     fact("Vehicle", plate ? el(Plate, null, plate) : record.vehicleClass, plate ? record.vehicleClass : "Picked at check-in"),
     fact("Contact", record.phone ? el("a", { href: `tel:${String(record.phone).replace(/[^\d+]/g, "")}`, className: "custFacts__link" }, record.phone) : "No phone",
       record.email ? el("a", { href: `mailto:${record.email}`, className: "custFacts__link" }, record.email) : ""));
@@ -20832,6 +20989,9 @@ function CustomerPageView({ onDiscard }) {
   const [chargesTab,  setChargesTab]  = React.useState("Charges");
   const [lineItems,   setLineItems]   = React.useState(DEFAULT_LINE_ITEMS);
   const [payments,    setPayments]    = React.useState([]);
+  // The saved card and its holds (Nov 30): the card panel's, and the
+  // payments list's labels.
+  const [cardInfo, reloadCard] = useCardOnFile(resCode);
 
   const [ratesForm, setRatesForm] = React.useState({
     source: "", vehicleClass: "",
@@ -20959,6 +21119,21 @@ function CustomerPageView({ onDiscard }) {
   const billPickup = rateStamp(resInfoForm.pickupDate, toDisplayTime(resInfoForm.pickupTime), resInfoForm.pickupMeridiem, false);
   const billReturn = returnedStamp(ra, billTimeZone) || rateStamp(resInfoForm.returnDate, toDisplayTime(resInfoForm.returnTime), resInfoForm.returnMeridiem, true);
   const billDays = chargeDays(billPickup, billReturn);
+
+  // After a charge or a capture (Nov 30): the payments read again, and the
+  // ones Stripe added put in the list, so Paid, Balance owing and the list
+  // change without a reload. Payments typed here and not yet saved stay.
+  const refreshPayments = React.useCallback(async () => {
+    if (!ra?.id) return;
+    const fresh = await supabase.from("rental_agreements").select("payments").eq("id", ra.id).limit(1).then(oneOrNone);
+    const server = fresh?.data && Array.isArray(fresh.data.payments) ? fresh.data.payments : null;
+    if (!server) return;
+    setPayments((prev) => {
+      const have = new Set(prev.map((x) => x.stripePaymentIntent).filter(Boolean));
+      return [...prev, ...server.filter((x) => x.stripePaymentIntent && !have.has(x.stripePaymentIntent))];
+    });
+    setRentalAgreements((prev) => prev.map((x) => (x.id === ra.id ? { ...x, payments: server } : x)));
+  }, [ra?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Hydrate lineItems and payments once from rental_agreements when the RA record first loads
   const raHydratedId = React.useRef(null);
@@ -21114,8 +21289,9 @@ function CustomerPageView({ onDiscard }) {
         prev.map((r) => r.resCode === resCode ? { ...r, rentalAgreementStatus: status } : r)
       );
       const synced = syncRAStatus(resCode, status);
-      // Closed: the final total goes on the card on file, if there is one.
-      if (status === "closed" && ra && ra.id) Promise.resolve(synced).then(() => chargeCardOnFile(ra.id));
+      // Closed: the final total goes on the card on file, if there is one,
+      // and the payments and the card are read again once it has (Nov 30).
+      if (status === "closed" && ra && ra.id) Promise.resolve(synced).then(() => chargeCardOnFile(ra.id)).then(() => { refreshPayments(); reloadCard(); });
     }, { tableName: "reservations", recordId: resCode, description: `Rental agreement status ${rentalAgreementStatus} -> ${status}.`,
          warning: `Change ${resCode} from ${midSentenceStatus(statusLabel(rentalAgreementStatus))} to ${midSentenceStatus(statusLabel(status))}?` });
   };
@@ -21620,7 +21796,7 @@ function CustomerPageView({ onDiscard }) {
   const OTHER_PAYMENT_TYPES = ["Cheque", "E-transfer", "Bank transfer (EFT)"];
 
   const fmtPayment = (p) => {
-    const card = p.type === "Stripe" ? (p.last4 ? `Card ending in ${p.last4}, paid online` : "Card, paid online")
+    const card = p.type === "Stripe" ? stripePaymentLabel(p, cardInfo && cardInfo.holds)
       : isCardType(p.type) && p.last4 ? `${p.type} Ending in ${p.last4}` : p.type;
     // Paid through a Bill-To link: the bill-to's, not the name on the card.
     const payer = p.type === "Stripe" && p.paidBy === "Bill-To" && btSrcCat && btSrcCat !== "Retail" && btSrcName ? btSrcName : p.cardholderName;
@@ -21698,7 +21874,7 @@ function CustomerPageView({ onDiscard }) {
         React.createElement("tbody", null, items.map(renderChargesRow))
       ),
       React.createElement("div", { className: "chargesTotalRow chargesTotalRow--section" },
-        React.createElement("span", { className: "chargesTotalLabel" }, `${title.split(" ")[0]} Total`),
+        React.createElement("span", { className: "chargesTotalLabel" }, `${title.split(" ")[0]} total`),
         React.createElement("span", { className: "chargesTotalValue" }, totalMoney(sectionTotal))
       ),
       taxLines.map((l) =>
@@ -21834,8 +22010,8 @@ function CustomerPageView({ onDiscard }) {
               )
             )
           ),
-      React.createElement("button", { type: "button", className: "addPaymentBtn", onClick: addPayment }, "+ Add Payment"),
-      resCode && React.createElement(CardOnFilePanel, { resCode, agreementId: ra?.id || null, status: rentalAgreementStatus }),
+      React.createElement("button", { type: "button", className: "addPaymentBtn", onClick: addPayment }, "+ Add payment"),
+      resCode && React.createElement(CardOnFilePanel, { info: cardInfo, reload: reloadCard, agreementId: ra?.id || null, status: rentalAgreementStatus, onCharged: refreshPayments }),
       ra?.id && React.createElement(StripePayLink, { agreementId: ra.id, unsaved: chargesEdited, retail: btSrcCat === "Retail", owes: linkOwes, saveLines: saveLinkLines, billToName: btSrcName || "", notYet: payLinkNotYet(rentalAgreementStatus) }),
       // A retail customer has one total paid and one balance, as at the top.
       btSrcCat === "Retail" && React.createElement("div", { className: "paymentsTotals" },
@@ -27783,6 +27959,8 @@ textarea:not([readonly]):focus{ outline: none; border-color: #F4845F; }
 .cardSettings__toggle span{ display: grid; gap: 2px; }
 .cardSettings__toggle small{ color: var(--fl-ink-3); font-size: var(--fl-text-sm); line-height: 1.45; }
 .cardSettings__actions{ display: flex; }
+/* Nov 30: what Complete close does with the card, said before and after. */
+.closeRentalNotice{ padding: 10px 12px; border-radius: 8px; border: 1px solid var(--fl-info-soft); background: var(--fl-info-soft); color: var(--fl-info); font-size: 13px; line-height: 1.45; font-weight: 500; }
 .closeRentalPrefilled{ padding: var(--fl-space-3) var(--fl-space-4); border-radius: var(--fl-radius); background: var(--fl-info-soft); color: var(--fl-info); font-weight: 500; }
 /* List pages (overnight-nov17): a header with the one primary action, then
    one search and the few filters people use, then the list. */
