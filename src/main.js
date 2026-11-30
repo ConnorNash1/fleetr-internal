@@ -21837,7 +21837,10 @@ function CustomerPageView({ onDiscard }) {
       : isCardType(p.type) && p.last4 ? `${p.type} Ending in ${p.last4}` : p.type;
     // Paid through a Bill-To link: the bill-to's, not the name on the card.
     const payer = p.type === "Stripe" && p.paidBy === "Bill-To" && btSrcCat && btSrcCat !== "Retail" && btSrcName ? btSrcName : p.cardholderName;
-    const parts = [card, payer, p.amount ? fmtMoney(parseFloat(p.amount) || 0) : ""].filter(Boolean);
+    // A card payment refunded through Stripe says so (Nov 30, billing-plans);
+    // Paid counts it net (charge_totals).
+    const refunded = p.type === "Stripe" ? parseFloat(p.refunded) || 0 : 0;
+    const parts = [card, payer, p.amount ? fmtMoney(parseFloat(p.amount) || 0) : "", refunded > 0 ? `${fmtMoney(refunded)} refunded` : ""].filter(Boolean);
     return parts.join(" · ");
   };
 
