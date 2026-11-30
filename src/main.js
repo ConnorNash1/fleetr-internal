@@ -19322,9 +19322,27 @@ function CloseRentalPage() {
   }, [handoffId, openRows]);
   const row     = openRows.find((r) => r.id === (final?.rentalAgreementId || selectedId)) || null;
   const ra      = (rentalAgreements || []).find((a) => a.id === final?.rentalAgreementId) || null;
-  const vehicle = row?.plate
+  const branchVehicle = row?.plate
     ? (fleet || []).find((v) => normalizePlate(v.plate) === normalizePlate(row.plate)) || null
     : null;
+  // A car that belongs to another branch of the company (Nov 30): staff read
+  // only their own branch's fleet, so it is not in `fleet`, and the close
+  // used to set no status for it and leave the done screen's Vehicle status
+  // line out (HVD 121, a Harbourview Airport car returned at Downtown).
+  // close_rental_vehicle reads it by the rental, and close_rental_vehicle_status
+  // sets it below (close_other_branch_vehicle.sql in fleetr-infra).
+  const [otherBranchVehicle, setOtherBranchVehicle] = React.useState(null);
+  const vehicleAgreementId = final?.rentalAgreementId || selectedId || null;
+  React.useEffect(() => {
+    let live = true;
+    setOtherBranchVehicle(null);
+    if (!vehicleAgreementId || !row?.plate || branchVehicle) return undefined;
+    supabase.rpc("close_rental_vehicle", { p_agreement_id: vehicleAgreementId }).then(({ data }) => {
+      if (live && data && data.id) setOtherBranchVehicle({ ...data, otherBranch: true });
+    }, () => {});
+    return () => { live = false; };
+  }, [vehicleAgreementId, row?.plate, !!branchVehicle]); // eslint-disable-line react-hooks/exhaustive-deps
+  const vehicle = branchVehicle || otherBranchVehicle;
 
   // The status the returned vehicle lands on, the same rule staff get when
   // they move one out of Ready Returns: damage reported beats the default, and
@@ -19635,10 +19653,22 @@ function CloseRentalPage() {
         // the row afterwards was how that was caught. skipFleet stops the
         // second write existing, so the ordering it guarded against cannot
         // arise.
+        // Whether the status was saved (Nov 30): the write was not checked,
+        // and a write the fleet's row security refuses changes no row
+        // without an error. A car of another branch goes through
+        // close_rental_vehicle_status, which staff may call for a rental
+        // they can see.
+        let vehicleSaved = false;
         if (vehicle) {
           const patch = { status: vehicleStatus.status, currentRenter: null, dueBack: null, fileType: null };
-          await supabase.from("fleet").update(patch).eq("id", vehicle.id);
-          setFleet((prev) => prev.map((v) => (v.id === vehicle.id ? { ...v, ...patch } : v)));
+          if (vehicle.otherBranch) {
+            const set = await supabase.rpc("close_rental_vehicle_status", { p_agreement_id: ra.id, p_status: vehicleStatus.status });
+            vehicleSaved = !set?.error && !!(set?.data && set.data.ok);
+          } else {
+            const fleetRes = await supabase.from("fleet").update(patch).eq("id", vehicle.id);
+            vehicleSaved = !fleetRes?.error && Array.isArray(fleetRes?.data) && fleetRes.data.length > 0;
+            if (vehicleSaved) setFleet((prev) => prev.map((v) => (v.id === vehicle.id ? { ...v, ...patch } : v)));
+          }
         }
 
         // Nov 30: closed, the card is charged now, as part of the close: the
@@ -19668,6 +19698,7 @@ function CloseRentalPage() {
           agreementStatus: agreementOutcome.status,
           agreementReason: agreementOutcome.reason,
           vehicleStatus: vehicle ? vehicleStatus.status : null,
+          vehicleSaved,
           // Said once it is done, so in the past tense.
           forcedMessage: vehicle && vehicleStatus.forced
             ? resolvePmStatus(vehicle, returnedVehicleStatus(!!final?.newDamageFound, final?.vehicleRentable)).message : null,
@@ -19716,7 +19747,13 @@ function CloseRentalPage() {
       done.agreementReason && CLOSE_RENTAL_REASONS[done.agreementReason] &&
         line("Reason", CLOSE_RENTAL_REASONS[done.agreementReason]),
       done.gasOwed && line("Gas owed", staffMoney(done.gasOwed)),
-      done.vehicleStatus && line("Vehicle status", sentenceStatus(done.vehicleStatus)),
+      // Always said when the rental has a car (Nov 30): its new status, or
+      // that it was not changed and why.
+      done.plate && line("Vehicle status", done.vehicleStatus && done.vehicleSaved ? sentenceStatus(done.vehicleStatus) : "Not changed"),
+      done.plate && !done.vehicleStatus && React.createElement("div", { className: "closeRentalWarning" },
+        `${done.plate} was not found in the fleet, so its status was not changed. Check the fleet by hand.`),
+      done.plate && done.vehicleStatus && !done.vehicleSaved && React.createElement("div", { className: "closeRentalWarning" },
+        `${done.plate}'s status could not be saved. Set it to ${midSentenceStatus(sentenceStatus(done.vehicleStatus))} from the vehicle's page.`),
       done.forcedMessage && React.createElement("div", { className: "closeRentalWarning" }, done.forcedMessage),
       !done.plate && React.createElement("div", { className: "closeRentalWarning" },
         "This agreement has no vehicle on file, so no vehicle status was changed. Check the fleet by hand."),
