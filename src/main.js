@@ -5923,6 +5923,7 @@ function VehicleDetailPage() {
 
   const plate   = new URLSearchParams(location.search).get("plate") || "";
   const vehicle = fleet.find((v) => v.plate === plate) || {};
+  const kmLimited = useKmLimited();
 
   // Active RA for this plate (open rental) \u2014 used for currentRenter, resCode, returnDate
   const activeRa = plate
@@ -6084,6 +6085,8 @@ function VehicleDetailPage() {
           vehicle.vehicleClass && React.createElement(Chip, null, vehicle.vehicleClass))),
       activeRa && React.createElement("div", { className: "custHead__actions" },
         React.createElement(Button, { variant: "secondary", onClick: () => navigate(customerPath(activeRa.resCode)) }, `Open ${activeRa.customer || "the renter"}'s rental`))),
+    // Dec 1 (rental-profit): at 100,000 km it is never rented again.
+    vehicle.id && kmLimited.has(vehicle.id) && React.createElement("div", { className: "loginError kmLimitNote", role: "status" }, KM_LIMIT_MESSAGE),
     React.createElement("div", { className: "custFacts custFacts--vehicle" },
       [["Odometer", latestRa?.mileage != null ? fmtDistance(latestRa.mileage) : vehicle.currentOdometer != null ? fmtDistance(vehicle.currentOdometer) : "Not read yet", ""],
        ["Fuel", fuelText(latestRa?.fuelAtPickup || vehicle.currentFuelLevel) || "Not read yet", ""],
@@ -9147,6 +9150,8 @@ function ReportsPage() {
   const location = useLocation();
   const { currentUser } = React.useContext(AppContext);
   const isExec = roleAtLeast(currentUser?.role, "Exec");
+  // Profit per car is an Exec's or an Admin's (rental-profit).
+  const isAdmin = roleAtLeast(currentUser?.role, "Admin");
   const asked = new URLSearchParams(location.search).get("section");
   const reportsOn = isFeatureEnabled("reports");
   const [branches, setBranches] = React.useState([]);
@@ -9189,6 +9194,7 @@ function ReportsPage() {
       { key: "lost",     title: "Lost demand",            render: ready((d) => el(LostDemandReport, { data: d })) },
       { key: "owed",     title: "Money owed",             render: ready((d) => el(OwedReport, { data: d })) },
       { key: "economics", title: "Vehicle economics",     render: ready((d) => el(EconomicsReport, { data: d })) },
+      ...(isAdmin ? [{ key: "profit", title: "Profit per car", render: () => el(ProfitReport, { branch, range }) }] : []),
     ] : []),
   ];
   // One report at a time (overnight-nov17): the one asked for, else the
@@ -9203,7 +9209,8 @@ function ReportsPage() {
     el("header", { className: "listHead" },
       el("h1", { className: "page__title" }, "Reports"),
       pastOn && days > 0 && el("span", { className: "reports__range" },
-        `${shortDay(range.from)} to ${shortDay(range.to)}, compared with the ${days} day${days === 1 ? "" : "s"} before`)),
+        current.key === "profit" ? `${shortDay(range.from)} to ${shortDay(range.to)}`
+          : `${shortDay(range.from)} to ${shortDay(range.to)}, compared with the ${days} day${days === 1 ? "" : "s"} before`)),
     el("div", { className: "listTools reports__tools" },
       isExec && el("select", { className: "flInput reports__branch", "aria-label": "Branch", value: branch, onChange: (e) => setBranch(e.target.value) },
         el("option", { value: "company" }, "Whole company"),
@@ -9214,11 +9221,130 @@ function ReportsPage() {
       pastOn && preset === "custom" && el("div", { className: "reports__custom" },
         el(DateField, { className: "flInput", ariaLabel: "From", value: custom.from, max: custom.to, onChange: (v) => setCustom((c) => ({ ...c, from: v })) }),
         el(DateField, { className: "flInput", ariaLabel: "To", value: custom.to, min: custom.from, onChange: (v) => setCustom((c) => ({ ...c, to: v })) }))),
-    reportsOn && data && el(ReportRecommendations, { items: data.recommend, here }),
+    reportsOn && data && current.key !== "profit" && el(ReportRecommendations, { items: data.recommend, here }),
     el("nav", { className: "tabs", role: "tablist", "aria-label": "Reports" },
       SECTS.map(({ key, title }) => el("button", { key, type: "button", role: "tab", id: `report-tab-${key}`, "aria-selected": key === current.key, "aria-controls": `report-${key}`,
         className: `tabs__tab${key === current.key ? " tabs__tab--on" : ""}`, onClick: () => setTab(key) }, title))),
     el("section", { className: "flCard reports__panel", role: "tabpanel", id: `report-${current.key}`, "aria-labelledby": `report-tab-${current.key}` }, current.render()));
+}
+
+// ─── Profit per car (rental-profit, Dec 1) ─────────────────────────────────
+// Exec and Admin only (profit_per_car in fleetr-infra rental_profit.sql says
+// the same): per vehicle over the dates asked, what its rentals that closed
+// brought in before tax (rental days, protection and extras, from
+// charge_totals), less fleetr's fees on their payments, Stripe's processing
+// fee on each card payment, insurance from the company's monthly amount for
+// the days it was in the fleet, and an estimate of wear from the kilometres
+// it was rented. Sortable, with a CSV export.
+const PROFIT_COLUMNS = [
+  { key: "plate",      label: "Vehicle",          sort: (v) => String(v.plate || "") },
+  { key: "daysRented", label: "Days rented",      sort: (v) => Number(v.daysRented) || 0 },
+  { key: "revenue",    label: "Revenue",          sort: (v) => Number(v.revenue) || 0 },
+  { key: "fleetrFees", label: "fleetr fees",      sort: (v) => Number(v.fleetrFees) || 0 },
+  { key: "stripeFees", label: "Stripe fees",      sort: (v) => Number(v.stripeFees) || 0 },
+  { key: "insurance",  label: "Insurance",        sort: (v) => Number(v.insurance) || 0 },
+  { key: "wear",       label: "Wear (estimate)",  sort: (v) => Number(v.wear) || 0 },
+  { key: "profit",     label: "Profit",           sort: (v) => Number(v.profit) || 0 },
+];
+const profitDays = (n) => { const x = Number(n) || 0; return Number.isInteger(x) ? String(x) : x.toFixed(1); };
+// Sorted by a column: text A to Z first, numbers largest first.
+function sortProfitRows(rows, key, dir) {
+  const col = PROFIT_COLUMNS.find((c) => c.key === key) || PROFIT_COLUMNS[PROFIT_COLUMNS.length - 1];
+  const sign = dir === "asc" ? 1 : -1;
+  return [...(rows || [])].sort((a, b) => {
+    const x = col.sort(a), y = col.sort(b);
+    const c = typeof x === "string" ? x.localeCompare(y) : x - y;
+    return c !== 0 ? sign * c : String(a.plate || "").localeCompare(String(b.plate || ""));
+  });
+}
+const csvCell = (v) => { const t = v == null ? "" : String(v); return /[",\n\r]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+function profitCsv(data, rows) {
+  const money = (n) => (n == null ? "" : Number(n).toFixed(2));
+  const head = ["Plate", "Vehicle", "Class", "Branch", "Days in fleet", "Days rented", "Rentals closed", "Revenue before tax",
+    "fleetr fees", "Stripe fees", "Insurance", "Rental km", "Wear (estimate)", "Profit"];
+  const lines = rows.map((v) => [v.plate, v.vehicle || "", v.vehicleClass || "", v.branch || "", v.daysInFleet, profitDays(v.daysRented), v.rentals,
+    money(v.revenue), money(v.fleetrFees), money(v.stripeFees), v.insurance == null ? "Insurance not included" : money(v.insurance),
+    v.km, money(v.wear), money(v.profit)]);
+  return [head, ...lines].map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+function downloadText(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+const PROFIT_REASONS = {
+  admin_only: "Profit per car is for an Exec or an Admin.",
+  bad_dates: "Pick dates a year apart or less.",
+  no_branch: "Pick a branch to work at first.",
+};
+function ProfitReport({ branch, range }) {
+  const el = React.createElement;
+  const [data, setData] = React.useState(null);
+  const [error, setError] = React.useState("");
+  const [sort, setSort] = React.useState({ key: "profit", dir: "desc" });
+  React.useEffect(() => {
+    if (!branch || !range.from || !range.to || range.to < range.from) return undefined;
+    let live = true;
+    setData(null); setError("");
+    supabase.rpc("profit_per_car", { p_location_id: branch === "company" ? null : branch, p_from: range.from, p_to: range.to }).then(({ data: out, error: err }) => {
+      if (!live) return;
+      if (err || !out || !out.ok) setError(PROFIT_REASONS[out && out.reason] || "Profit per car could not be loaded. Try again.");
+      else setData(out);
+    });
+    return () => { live = false; };
+  }, [branch, range.from, range.to]);
+  if (error) return el("div", { className: "loginError" }, error);
+  if (!data) return el("div", { className: "skelBox avail__skel", role: "status", "aria-label": "Loading" });
+  const t = data.totals || {};
+  const rows = sortProfitRows(data.vehicles, sort.key, sort.dir);
+  const costs = Number(t.fleetrFees || 0) + Number(t.stripeFees || 0) + Number(t.insurance || 0) + Number(t.wear || 0);
+  const pick = (key) => setSort((s) => (s.key === key ? { key, dir: s.dir === "desc" ? "asc" : "desc" } : { key, dir: key === "plate" ? "asc" : "desc" }));
+  const money = (n) => reportMoney(n, true);
+  const exportCsv = () => downloadText(`profit-per-car-${data.from}-to-${data.to}.csv`, profitCsv(data, rows), "text/csv;charset=utf-8");
+  return el(React.Fragment, null,
+    el("div", { className: "reportKpis" },
+      el(ReportKpi, { title: "Total profit", value: reportMoney(t.profit), note: `${t.vehicles || 0} vehicle${t.vehicles === 1 ? "" : "s"}, before tax` }),
+      el(ReportKpi, { title: "Average profit per car per month", value: reportMoney(t.averagePerCarMonth),
+        note: `over ${Number(t.carMonths || 0).toLocaleString("en-CA", { maximumFractionDigits: 1 })} car-months in the fleet` }),
+      el(ReportKpi, { title: "Revenue, before tax", value: reportMoney(t.revenue), note: `${profitDays(t.daysRented)} days rented` }),
+      el(ReportKpi, { title: "Costs", value: reportMoney(costs), note: data.insuranceIncluded ? "fees, insurance and wear" : "fees and wear. Insurance not included" })),
+    !data.insuranceIncluded && el("p", { className: "profit__note", role: "status" },
+      "Insurance not included. Set Insurance per car per month in ",
+      el("a", { href: "#/company?section=costs" }, "Company settings"), " to count it."),
+    el("div", { className: "profit__tools" },
+      el("label", { className: "profit__sortPhone" },
+        el("span", null, "Sort by"),
+        el("select", { className: "flInput", value: `${sort.key}:${sort.dir}`, onChange: (e) => { const [key, dir] = e.target.value.split(":"); setSort({ key, dir }); } },
+          PROFIT_COLUMNS.flatMap((c) => c.key === "plate"
+            ? [el("option", { key: "plate:asc", value: "plate:asc" }, "Plate, A to Z")]
+            : [el("option", { key: `${c.key}:desc`, value: `${c.key}:desc` }, `${c.label}, highest first`),
+               el("option", { key: `${c.key}:asc`, value: `${c.key}:asc` }, `${c.label}, lowest first`)]))),
+      el(Button, { variant: "secondary", onClick: exportCsv, disabled: !rows.length }, "Export CSV")),
+    rows.length === 0 ? el("p", { className: "closeRentalHint" }, "No vehicles here yet.")
+      : el("table", { className: "dashboardTable profitTable" },
+          el("thead", null, el("tr", null, PROFIT_COLUMNS.map((c) => el("th", { key: c.key, scope: "col",
+            "aria-sort": sort.key === c.key ? (sort.dir === "asc" ? "ascending" : "descending") : "none",
+            className: c.key === "plate" ? undefined : "profitTable__num" },
+            el("button", { type: "button", className: "profitTable__sort", onClick: () => pick(c.key) }, c.label))))),
+          el("tbody", null, rows.map((v) => el("tr", { key: v.id },
+            el("td", null,
+              el("div", { className: "profitTable__car" },
+                el(PlateLink, { plate: v.plate }),
+                el("span", { className: "profitTable__model" }, [v.vehicle, v.vehicleClass].filter(Boolean).join(" · ")),
+                v.kmLimitReached && el("span", { className: "needsYou__tag needsYou__tag--disputed" }, "Reached 100,000 km"))),
+            el("td", { className: "profitTable__num" }, profitDays(v.daysRented)),
+            el("td", { className: "profitTable__num" }, money(v.revenue)),
+            el("td", { className: "profitTable__num" }, money(v.fleetrFees)),
+            el("td", { className: "profitTable__num" }, money(v.stripeFees)),
+            el("td", { className: "profitTable__num" }, v.insurance == null ? "Not included" : money(v.insurance)),
+            el("td", { className: "profitTable__num", title: `${Number(v.km || 0).toLocaleString("en-CA")} km rented` }, money(v.wear)),
+            el("td", { className: `profitTable__num profitTable__profit${Number(v.profit) < 0 ? " profitTable__profit--loss" : ""}` }, money(v.profit)))))),
+    el("p", { className: "closeRentalHint" },
+      `Rentals that closed in these dates, shared between vehicles by the time each was on the rental. Revenue is every charge before tax: rental days, protection and extras. fleetr fees are those on the rentals' payments; Stripe fees are Stripe's processing fee on each card payment. `
+      + (data.insuranceIncluded ? `Insurance is ${reportMoney(data.insurancePerCarMonth, true)} a car a month, for the days each was in the fleet. ` : "")
+      + `Wear is an estimate: kilometres rented times ${reportMoney(data.wearCostPerKm, true)} a km.`));
 }
 
 // ─── AuditLogPage ────────────────────────────────────────────────────────────
@@ -10831,11 +10957,18 @@ function CompanyPage() {
       "div", { className: "page companySetup" },
       React.createElement("h1", { className: "companySetup__title" }, "Company"),
       roleAtLeast(currentUser?.role, "Admin")
-        ? React.createElement(CompanyStep, {
-            id: "company-step-staff", stepKey: "staff", n: null, title: "Staff", state: "done",
-            current: false, open: openSteps.staff !== false, showState: false,
-            onToggle: () => setOpenSteps((o) => ({ ...o, staff: o.staff === false })),
-          }, React.createElement(StaffPage, { embedded: true }))
+        ? React.createElement(React.Fragment, null,
+            React.createElement(CompanyStep, {
+              id: "company-step-staff", stepKey: "staff", n: null, title: "Staff", state: "done",
+              current: false, open: openSteps.staff !== false, showState: false,
+              onToggle: () => setOpenSteps((o) => ({ ...o, staff: o.staff === false })),
+            }, React.createElement(StaffPage, { embedded: true })),
+            // The costs Profit per car counts are an Admin's too (rental-profit).
+            React.createElement(CompanyStep, {
+              id: "company-step-costs", stepKey: "costs", n: null, title: "Costs for profit per car", state: "done",
+              current: false, open: !!openSteps.costs, showState: false,
+              onToggle: () => setOpenSteps((o) => ({ ...o, costs: !o.costs })),
+            }, React.createElement(CompanyCostsSection)))
         : React.createElement("div", { className: "resvEmpty" },
             "Company settings are managed by an Exec, and staff by an Admin at your branch.")
     );
@@ -11023,7 +11156,13 @@ function CompanyPage() {
         key: "invoicing", id: "company-step-invoicing", stepKey: "invoicing", n: null, title: "Invoicing", state: "done",
         current: false, open: !!openSteps.invoicing, onToggle: () => setOpenSteps((o) => ({ ...o, invoicing: !o.invoicing })),
         busy: stepBusy, showState: false,
-      }, el(InvoicingSection))) })),
+      }, el(InvoicingSection)),
+      // Exec and Admin: the costs Profit per car counts (rental-profit).
+      el(CompanyStep, {
+        key: "costs", id: "company-step-costs", stepKey: "costs", n: null, title: "Costs for profit per car", state: "done",
+        current: false, open: !!openSteps.costs, onToggle: () => setOpenSteps((o) => ({ ...o, costs: !o.costs })),
+        busy: stepBusy, showState: false,
+      }, el(CompanyCostsSection))) })),
   );
 }
 
@@ -11348,6 +11487,74 @@ function CardOnFileSettings() {
         onChange: (e) => setD({ ...d, billTo: e.target.value }) },
         BILL_TO.map(([v, label]) => el("option", { key: v, value: v }, label)))),
     isExec && el("div", { className: "cardSettings__actions" }, el(Button, { onClick: save, disabled: !changed || !valid, loading: busy }, "Save")),
+    msg && el("p", { className: "closeRentalHint", role: "status" }, msg));
+}
+
+// ─── Costs for profit per car (rental-profit, Dec 1) ────────────────────────
+// Two company settings an Exec or an Admin keeps (company_cost_settings and
+// set_company_cost_settings, fleetr-infra rental_profit.sql): insurance per
+// car per month, blank to leave insurance out, and the wear cost per km
+// rented, $0.07 to start. Profit per car in Reports reads both.
+const COST_REASONS = {
+  bad_insurance: "Insurance is an amount from $0 to $100,000 a month, to the cent, or blank.",
+  bad_wear: "Wear cost is an amount from $0 to $10 a km, to a tenth of a cent.",
+  admin_only: "Only an Exec or an Admin can change these.",
+};
+// What was typed, as a number: blank is null, anything else must be one.
+const costValue = (text, places) => {
+  const t = String(text ?? "").replace(/[$,\s]/g, "");
+  if (t === "") return { ok: true, value: null };
+  if (!new RegExp(`^\\d+(\\.\\d{1,${places}})?$`).test(t)) return { ok: false };
+  return { ok: true, value: Number(t) };
+};
+// $0.07 shows as 0.07, $0.075 as 0.075.
+const costWearText = (n) => Number(n).toFixed(3).replace(/0$/, "");
+function CompanyCostsSection() {
+  const el = React.createElement;
+  const [saved, setSaved] = React.useState(null);
+  const [d, setD] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [msg, setMsg] = React.useState("");
+  const [err, setErr] = React.useState("");
+  React.useEffect(() => {
+    let live = true;
+    supabase.rpc("company_cost_settings").then(({ data }) => {
+      if (!live) return;
+      const v = data && data.ok
+        ? { insurance: data.insurancePerCarMonth == null ? "" : Number(data.insurancePerCarMonth).toFixed(2), wear: costWearText(data.wearCostPerKm ?? 0.07) }
+        : { insurance: "", wear: "0.07" };
+      setSaved(v); setD(v);
+      if (!data || !data.ok) setErr(COST_REASONS[data && data.reason] || "These could not be loaded. Try again.");
+    });
+    return () => { live = false; };
+  }, []);
+  if (!d) return el("div", { className: "skelBox", style: { height: 120 }, role: "status", "aria-label": "Loading" });
+  const ins = costValue(d.insurance, 2), wear = costValue(d.wear, 3);
+  const insBad = !ins.ok || (ins.value != null && ins.value > 100000);
+  const wearBad = !wear.ok || wear.value == null || wear.value > 10;
+  const changed = d.insurance !== saved.insurance || d.wear !== saved.wear;
+  const save = async () => {
+    setBusy(true); setMsg(""); setErr("");
+    const { data, error } = await supabase.rpc("set_company_cost_settings", { p_insurance: ins.value, p_wear: wear.value });
+    setBusy(false);
+    if (error || !data || !data.ok) { setErr(COST_REASONS[data && data.reason] || "That did not save. Try again."); return; }
+    const v = { insurance: data.insurancePerCarMonth == null ? "" : Number(data.insurancePerCarMonth).toFixed(2), wear: costWearText(data.wearCostPerKm) };
+    setSaved(v); setD(v); setMsg("Saved.");
+  };
+  return el("div", { className: "costSettings" },
+    el("p", { className: "closeRentalHint", style: { margin: 0 } }, "Used by Profit per car in Reports."),
+    el(Field, { label: "Insurance per car per month", htmlFor: "cost-insurance", error: insBad ? COST_REASONS.bad_insurance : "",
+      hint: "Counted for each day a vehicle is in the fleet. Leave blank to leave insurance out." },
+      el("div", { className: "flInputAffix", style: { maxWidth: "180px" } }, el("span", null, "$"),
+        el("input", { id: "cost-insurance", className: "flInput", inputMode: "decimal", maxLength: 10, value: d.insurance, placeholder: "Not set",
+          "aria-invalid": insBad || undefined, onChange: (e) => { setMsg(""); setD({ ...d, insurance: e.target.value }); } }))),
+    el(Field, { label: "Wear cost per km", htmlFor: "cost-wear", error: wearBad ? COST_REASONS.bad_wear : "",
+      hint: "An estimate of tires, brakes and other wear for each km rented. $0.07 to start." },
+      el("div", { className: "flInputAffix", style: { maxWidth: "180px" } }, el("span", null, "$"),
+        el("input", { id: "cost-wear", className: "flInput", inputMode: "decimal", maxLength: 6, value: d.wear,
+          "aria-invalid": wearBad || undefined, onChange: (e) => { setMsg(""); setD({ ...d, wear: e.target.value }); } }))),
+    el("div", { className: "cardSettings__actions" }, el(Button, { onClick: save, disabled: !changed || insBad || wearBad, loading: busy }, "Save")),
+    err && el(FieldError, { text: err }),
     msg && el("p", { className: "closeRentalHint", role: "status" }, msg));
 }
 
@@ -19877,6 +20084,26 @@ function CloseRentalPage() {
   ));
 }
 
+// ─── 100,000 km (rental-profit, Dec 1) ──────────────────────────────────────
+// A vehicle at 100,000 km or more is never rented again (fleetr-infra
+// rental_profit.sql, a fixed rule). The database refuses it everywhere; the
+// staff app reads which vehicles those are (fleet_km_limit) to say so on
+// Switch Out and on the vehicle page, by vehicle id.
+const KM_LIMIT_MESSAGE = "This vehicle has reached 100,000 km and can't be rented.";
+const isKmLimitError = (err) => /km_limit/.test(String((err && (err.message || err.details)) || err || ""));
+function useKmLimited() {
+  const { fleet } = React.useContext(AppContext);
+  const [ids, setIds] = React.useState(() => new Set());
+  React.useEffect(() => {
+    let live = true;
+    supabase.rpc("fleet_km_limit").then(({ data }) => {
+      if (live && Array.isArray(data)) setIds(new Set(data.map((v) => v.id)));
+    });
+    return () => { live = false; };
+  }, [fleet]);
+  return ids;
+}
+
 // ─── Switch Out ──────────────────────────────────────────────────────────────
 // One rental, two vehicles: the customer brings a vehicle back mid-rental and
 // leaves in another one. The agreement, the customer, the dates and everything
@@ -19904,6 +20131,7 @@ const SWITCH_OUT_AVAILABLE_STATUS = "Available";
 // instead, rather than reporting nothing found.
 function SwitchOutVehicleStep({ row, onBack, onNext }) {
   const { fleet } = React.useContext(AppContext);
+  const kmLimited = useKmLimited();
   const isMobile = useMobile();
   const [plate,    setPlate]    = React.useState("");
   const [province, setProvince] = React.useState("All");
@@ -19914,8 +20142,9 @@ function SwitchOutVehicleStep({ row, onBack, onNext }) {
     (province === "All" || !v.province || v.province === province);
 
   const candidates  = !query ? [] : (fleet || []).filter(matchesPlate);
-  const available   = candidates.filter((v) => v.status === SWITCH_OUT_AVAILABLE_STATUS);
-  const unavailable = candidates.filter((v) => v.status !== SWITCH_OUT_AVAILABLE_STATUS);
+  // Dec 1: a vehicle at 100,000 km is never rented again, Available or not.
+  const available   = candidates.filter((v) => v.status === SWITCH_OUT_AVAILABLE_STATUS && !kmLimited.has(v.id));
+  const unavailable = candidates.filter((v) => v.status !== SWITCH_OUT_AVAILABLE_STATUS || kmLimited.has(v.id));
 
   const describe = (v) => [v.year, v.make, v.model].filter(Boolean).join(" ") || v.vehicleClass || "-";
 
@@ -19925,7 +20154,9 @@ function SwitchOutVehicleStep({ row, onBack, onNext }) {
       ? React.createElement("div", { className: "resvEmpty" },
           unavailable.length === 0
             ? "No vehicle with that plate and province."
-            : `${unavailable[0].plate} is ${unavailable[0].status}, so it cannot be switched to. Only vehicles showing Available can.`)
+            : kmLimited.has(unavailable[0].id)
+              ? `${unavailable[0].plate}: ${KM_LIMIT_MESSAGE}`
+              : `${unavailable[0].plate} is ${unavailable[0].status}, so it cannot be switched to. Only vehicles showing Available can.`)
       : isMobile
         ? available.map((v) =>
             React.createElement("button", {
@@ -20181,7 +20412,10 @@ function SwitchOutPage() {
             const undoRes = await undoClose();
             if (undoRes?.error) { undone = false; console.warn("switch out: undoing the old leg failed:", undoRes.error); }
           }
-          setRefusal(undone
+          // Dec 1: the database refuses a replacement at 100,000 km.
+          setRefusal(undone && isKmLimitError(openRes?.error)
+            ? `Nothing was switched. ${newVehicle.plate}: ${KM_LIMIT_MESSAGE}`
+            : undone
             ? "Nothing was switched: the vehicle history could not be saved. Try again."
             : `Nothing was switched: the vehicle history could not be saved, and the history record for ${row?.plate || "the vehicle coming back"} ` +
               "was left closed. Tell support before trying again.");
@@ -25313,6 +25547,30 @@ select.resFormInput.avail__pick{ width: auto; max-width: 100%; font-size: 16px; 
 .reportStack > span{ min-width: 3px; border-radius: 2px; }
 .reportRecs{ margin-bottom: 18px; padding: 14px 16px; border: 1px solid #EEEDE9; border-radius: 12px; background: #FFFFFF; }
 @media (max-width: 640px){ .reportBars__row{ grid-template-columns: 90px 1fr auto; } }
+/* Profit per car (rental-profit, Dec 1). */
+.profit__note{ margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; background: #FBF3EF; color: #1F1E1D; font-size: 13.5px; line-height: 1.45; }
+.profit__note a{ color: #A8492B; font-weight: 600; }
+.profit__tools{ display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-bottom: 10px; }
+.profit__sortPhone{ display: none; align-items: center; gap: 8px; flex: 1; min-width: 0; font-size: 13px; font-weight: 600; color: #6B6A66; }
+.profit__sortPhone select{ flex: 1; min-width: 0; min-height: 44px; }
+.profitTable th.profitTable__num, .profitTable td.profitTable__num{ text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.profitTable__sort{ display: inline-flex; align-items: center; gap: 4px; padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; text-align: inherit; }
+.profitTable__sort:hover{ color: #1F1E1D; }
+.profitTable__sort:focus-visible{ outline: 2px solid #E06D47; outline-offset: 2px; border-radius: 3px; }
+.profitTable th[aria-sort="ascending"] .profitTable__sort::after{ content: "\u2191"; color: #E06D47; }
+.profitTable th[aria-sort="descending"] .profitTable__sort::after{ content: "\u2193"; color: #E06D47; }
+.profitTable__car{ display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.profitTable__model{ color: #6B6A66; font-size: 12.5px; }
+.profitTable__profit{ font-weight: 700; color: #1F1E1D; }
+.profitTable__profit--loss{ color: #A8492B; }
+.costSettings{ display: grid; gap: var(--fl-space-3); max-width: 520px; }
+.kmLimitNote{ margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; background: #FBEDEA; text-align: left; }
+@media (max-width: 767px){
+  .profit__sortPhone{ display: flex; flex: 1 1 100%; }
+  .profit__tools{ flex-wrap: wrap; }
+  .profit__tools .flBtn{ flex: 1 1 100%; min-height: 44px; }
+  .profitTable td.profitTable__num{ white-space: normal; }
+}
 .homeAvail__scroll{ overflow-x: auto; max-width: 100%; }
 .homeAvail{ display: grid; gap: 2px; align-items: stretch; min-width: 760px; }
 .homeAvail__day{ position: relative; padding-top: 14px; font-size: 11px; color: #6B6A66; text-align: center; }
