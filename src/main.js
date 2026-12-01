@@ -6107,9 +6107,9 @@ function VehicleDetailPage() {
         detailRow("Year / make / model", [vehicle.year, vehicle.make, vehicle.model].filter(Boolean).join(" ") || "\u00b7"),
         detailRow("Colour", vehicle.colour),
         detailRow("VIN", vehicle.vin),
-        detailRow("Odometer", latestRa?.mileage != null
-          ? fmtDistance(latestRa.mileage)
-          : vehicle.currentOdometer != null ? fmtDistance(vehicle.currentOdometer) : "\u00b7"),
+        // Dec 1: the current odometer, as the tile above and Current odometer
+        // below have it, not the last rental's reading at pickup.
+        detailRow("Odometer", vehicle.currentOdometer != null ? fmtDistance(vehicle.currentOdometer) : "\u00b7"),
         detailRow("Fuel level", fuelText(latestRa?.fuelAtPickup || vehicle.currentFuelLevel)),
         // An electric vehicle has no tank to size.
         !vehicleIsElectric(vehicle) && React.createElement(
