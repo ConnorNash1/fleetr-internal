@@ -6088,7 +6088,9 @@ function VehicleDetailPage() {
     // Dec 1 (rental-profit): at 100,000 km it is never rented again.
     vehicle.id && kmLimited.has(vehicle.id) && React.createElement("div", { className: "loginError kmLimitNote", role: "status" }, KM_LIMIT_MESSAGE),
     React.createElement("div", { className: "custFacts custFacts--vehicle" },
-      [["Odometer", latestRa?.mileage != null ? fmtDistance(latestRa.mileage) : vehicle.currentOdometer != null ? fmtDistance(vehicle.currentOdometer) : "Not read yet", ""],
+      // Dec 1: the vehicle's current odometer, as Current odometer below has
+      // it, not the last rental's reading at pickup.
+      [["Odometer", vehicle.currentOdometer != null ? fmtDistance(vehicle.currentOdometer) : "Not read yet", ""],
        ["Fuel", fuelText(latestRa?.fuelAtPickup || vehicle.currentFuelLevel) || "Not read yet", ""],
        ["With", activeRa ? (activeRa.customer || "A renter") : "Nobody", activeRa ? (activeRa.returnDate ? `Due back ${shortDay(activeRa.returnDate)}` : "Return date not set") : "On the lot"],
        ["Province", vehicle.province || "Not set", vehicle.vin ? `VIN ${vehicle.vin}` : ""]].map(([label, main, sub]) =>
