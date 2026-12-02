@@ -10175,8 +10175,15 @@ function GuidedSetup() {
   const saveScreen = {
     address: async () => {
       const parts = { street: d.street.trim(), city: d.city.trim(), province: d.province.trim(), postalCode: d.postalCode.trim().toUpperCase(), country: (d.country || "Canada").trim() };
-      const pin = await geocodeBranchAddress(parts);
+      // Dec 2 (release-dec2): as the Company page does, the pin starts at the
+      // city when the address itself can't be found, and the branch's local
+      // time is set from the pin, so the branch can be finished here.
+      const pin = (await geocodeBranchAddress(parts)) || (await geocodeBranchCity(parts));
       await rpc("save_branch_listing", { p_location_id: ctx.branchId, p_listing: pin ? { ...parts, latitude: pin[0], longitude: pin[1] } : parts });
+      if (pin) {
+        const zone = await branchTimeZoneAt(pin[0], pin[1]);
+        if (zone) await rpc("set_branch_time_zone", { p_location_id: ctx.branchId, p_time_zone: zone }).catch(() => null);
+      }
     },
     tax: async () => rpc("set_branch_sales_taxes", { p_location_id: ctx.branchId, p_taxes: [{ name: d.taxName.trim(), rate: Number(d.taxRate) }] }),
     fuel: async () => {
@@ -10272,6 +10279,27 @@ function GuidedSetup() {
     } finally { setBusy(false); }
   };
   const finishLater = () => navigate("/dashboard");
+
+  // Where Review's Finish goes for a part not done yet (Dec 2, release-dec2):
+  // the setup screen still to do, or, once those are saved and it still is
+  // not done, the Company page, where the rest can be finished (a pin to
+  // drag, a branch's local time, rates under any source), never back to a
+  // screen that is already saved.
+  const finishTarget = (screenKey) => {
+    if (screenKey === "address") {
+      const taxes = ctx.taxRow ? (ctx.taxRow.taxes || ctx.taxRow.salesTaxes || []) : [];
+      if (!(Array.isArray(taxes) && taxes.length)) return { screen: "tax" };
+      if (!(itemOf("fuel_rate") && itemOf("fuel_rate").done)) return { screen: "fuel" };
+      return { href: "#/company?section=business" };
+    }
+    if (screenKey === "rates") {
+      const src = fleetrSource();
+      const saved = (src && lists().rates && lists().rates[src.name]) || {};
+      const all = classes().length > 0 && classes().every((c) => Number(saved[c.name]) > 0);
+      return all ? { href: "#/company?section=rates" } : { screen: "rates" };
+    }
+    return { screen: screenKey };
+  };
 
   // ── The screens ──
   const field = (key, label, props = {}) => el(Field, { label, htmlFor: `setup-${key}`, hint: props.hint },
@@ -10418,7 +10446,7 @@ function GuidedSetup() {
           el(AddVehicleForm, { onAdded: () => Promise.all([refreshSetup()]) }),
           n > 0 && el("p", { className: "gsNote" }, `${n} car${n === 1 ? "" : "s"} added.`));
       }
-      case "review": return el(GuidedSetupReview, { company: ctx.company, op, onEdit: (key) => go(SETUP_SCREENS.findIndex((x) => x.key === key)) });
+      case "review": return el(GuidedSetupReview, { company: ctx.company, op, finish: finishTarget, onEdit: (key) => go(SETUP_SCREENS.findIndex((x) => x.key === key)) });
       default: return null;
     }
   };
@@ -10460,7 +10488,7 @@ const SETUP_REFUSALS = {
 
 // The last screen: every part, done or not, each with a way back to it, and
 // Launch once fleetr says the company is ready.
-function GuidedSetupReview({ company, op, onEdit }) {
+function GuidedSetupReview({ company, op, onEdit, finish }) {
   const { setup, refreshSetup } = React.useContext(AppContext);
   const el = React.createElement;
   const [busy, setBusy] = React.useState(false);
@@ -10488,9 +10516,13 @@ function GuidedSetupReview({ company, op, onEdit }) {
   const row = ([title, keys, screenKey]) => {
     const { done, skipped, needed } = stateOf(keys);
     // A listing is finished on the Company page, where it can be seen as renters will.
+    // Finish goes where the part can still be finished (finishTarget).
+    const target = !done && finish ? finish(screenKey) : null;
     const action = screenKey === "listing" && needed
       ? el("a", { className: "flBtn flBtn--quiet", href: "#/company?section=listing" }, "Finish listing")
-      : el(Button, { variant: "quiet", onClick: () => onEdit(screenKey) }, done ? "Change" : "Finish");
+      : target && target.href
+        ? el("a", { className: "flBtn flBtn--quiet", href: target.href }, "Finish")
+        : el(Button, { variant: "quiet", onClick: () => onEdit(target ? target.screen : screenKey) }, done ? "Change" : "Finish");
     return el("li", { key: title, className: "gsReview__row" },
       el("span", { className: `gsReview__mark${done ? " gsReview__mark--done" : ""}`, "aria-hidden": "true" }, done ? el(Icon, { name: "check", size: 14 }) : null),
       el("span", { className: "gsReview__title" }, title,
@@ -19915,7 +19947,15 @@ function CloseRentalPage() {
           } else {
             const fleetRes = await supabase.from("fleet").update(patch).eq("id", vehicle.id);
             vehicleSaved = !fleetRes?.error && Array.isArray(fleetRes?.data) && fleetRes.data.length > 0;
-            if (vehicleSaved) setFleet((prev) => prev.map((v) => (v.id === vehicle.id ? { ...v, ...patch } : v)));
+            // Dec 2 (release-dec2): the stored odometer follows the closing
+            // reading (the database does it as the rental closes,
+            // rental_agreement_vehicles_odometer), never lowered; shown here
+            // without a reload.
+            const closedAt = Number(final.closingMileage);
+            if (vehicleSaved) setFleet((prev) => prev.map((v) => (v.id !== vehicle.id ? v : {
+              ...v, ...patch,
+              ...(Number.isFinite(closedAt) && !(Number(v.currentOdometer) >= closedAt) ? { currentOdometer: closedAt } : {}),
+            })));
           }
         }
 
@@ -20871,6 +20911,7 @@ async function fetchChargeTotals({ lineItems, payments, salesTaxes, billToCatego
 const NO_CHARGE_TOTALS = {
   vehicleTotal: 0, otherTotal: 0, billToTotal: 0, customerTotal: 0, subTotal: 0, allTaxLines: [], billToTaxLines: [], customerTaxLines: [], taxTotal: 0,
   billToDue: 0, customerDue: 0, grandTotal: 0, billToPaid: 0, customerPaid: 0, totalPaid: 0, billToBalance: 0, customerBalance: 0, owing: 0,
+  billToRefunded: 0, customerRefunded: 0, totalRefunded: 0,
 };
 // The totals for these charges, asked for again a moment after they change;
 // the last answer stays up meanwhile. Null until the first answer, and while
@@ -22061,6 +22102,11 @@ function CustomerPageView({ onDiscard }) {
     billToTotal, customerTotal, subTotal, allTaxLines, billToTaxLines, customerTaxLines,
     billToDue, customerDue, grandTotal, billToPaid, customerPaid, totalPaid, billToBalance, customerBalance,
   } = chargeTotalsNow || NO_CHARGE_TOTALS;
+  // Dec 2 (release-dec2): a refund settles what it gave back, so the balance
+  // is the charges less what was paid and kept less what was refunded: a
+  // refund never leaves a balance owing (charge_totals' totalRefunded).
+  const totalRefunded = Number((chargeTotalsNow || NO_CHARGE_TOTALS).totalRefunded) || 0;
+  const retailBalance = Math.round((grandTotal - totalPaid - totalRefunded) * 100) / 100;
   // Until charge_totals has answered for this reservation's own lines (the
   // record in the forms, its agreement's charges in), every total is a
   // shimmer the width of a figure, never $0.00 from the empty default lines
@@ -22078,7 +22124,7 @@ function CustomerPageView({ onDiscard }) {
   // totals are in. Charge lines priced here since they were saved are saved
   // before a link is made, so the link asks for exactly this.
   const linkOwes = !chargeTotalsNow ? null : btSrcCat === "Retail"
-    ? { Customer: Math.max(0, Math.round((grandTotal - totalPaid) * 100) / 100) }
+    ? { Customer: Math.max(0, retailBalance) }
     : { Customer: Math.max(0, Math.round(customerBalance * 100) / 100), "Bill-To": Math.max(0, Math.round(billToBalance * 100) / 100) };
   const saveLinkLines = async () => {
     if (!ra?.id || chargesFinal || chargeLinesAsCounted(lineItems) === chargeLinesAsCounted(ra.lineItems)) return;
@@ -22251,7 +22297,7 @@ function CustomerPageView({ onDiscard }) {
         ? React.createElement("div", { className: "chargesInfoRow" },
             React.createElement("div", { className: "chargesInfoItem" },
               React.createElement("span", { className: "chargesInfoLabel" }, "Balance owing"),
-              React.createElement("span", { className: "chargesInfoValue" }, totalMoney(grandTotal - totalPaid))
+              React.createElement("span", { className: "chargesInfoValue" }, totalMoney(retailBalance))
             )
           )
         : React.createElement("div", { className: "chargesInfoRow" },
@@ -22334,13 +22380,17 @@ function CustomerPageView({ onDiscard }) {
           React.createElement("span", { className: "chargesTotalLabel" }, "Paid"),
           React.createElement("span", { className: "chargesTotalValue" }, totalMoney(totalPaid))
         ),
+        totalRefunded > 0 && React.createElement("div", { className: "chargesTotalRow" },
+          React.createElement("span", { className: "chargesTotalLabel" }, "Refunded"),
+          React.createElement("span", { className: "chargesTotalValue" }, totalMoney(totalRefunded))
+        ),
         React.createElement("div", { className: "chargesTotalRow chargesTotalRow--balance" },
           React.createElement("span", { className: "chargesTotalLabel" }, "Balance owing"),
           React.createElement("span", {
-            className: grandTotal - totalPaid > 0 ? "chargesTotalValue chargesTotalValue--owing"
-              : grandTotal - totalPaid < 0 ? "chargesTotalValue chargesTotalValue--credit"
+            className: retailBalance > 0 ? "chargesTotalValue chargesTotalValue--owing"
+              : retailBalance < 0 ? "chargesTotalValue chargesTotalValue--credit"
               : "chargesTotalValue",
-          }, totalMoney(Math.abs(grandTotal - totalPaid), grandTotal - totalPaid < 0 ? " CR" : grandTotal - totalPaid > 0 ? " owing" : ""))
+          }, totalMoney(Math.abs(retailBalance), retailBalance < 0 ? " CR" : retailBalance > 0 ? " owing" : ""))
         )
       ),
       btSrcCat !== "Retail" && React.createElement("div", { className: "paymentsTotals" },
