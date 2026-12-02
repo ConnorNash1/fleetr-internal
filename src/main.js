@@ -4588,9 +4588,12 @@ const AGRID_DOW = ["S", "M", "T", "W", "T", "F", "S"];
 function AvailGrid({ data, from = 0, days, onPick, label }) {
   const el = React.createElement;
   const count = Math.max(1, Math.min(days, (data.classes[0]?.free || []).length - from || days));
-  const dates = Array.from({ length: count }, (_, i) => dayAfter(data.start, from + i));
+  // A branch with no classes or cars yet (a company still in setup) has no
+  // days to show and no start date: the grid says so instead of working out
+  // dates from nothing, which threw and blanked the whole app (Dec 2).
+  const dates = data.start ? Array.from({ length: count }, (_, i) => dayAfter(data.start, from + i)) : [];
   const todayIso = isoOffset(0);
-  const stocked = data.classes.filter((c) => !availNoVehicles(c));
+  const stocked = data.start ? data.classes.filter((c) => !availNoVehicles(c)) : [];
   const empty = data.classes.filter(availNoVehicles);
   const isMobile = useMobile();
   // A day is a finger wide on a phone (44px, the touch control size); the grid scrolls.
@@ -8849,7 +8852,7 @@ function AvailabilityReport({ branchPick }) {
 
   return el("div", { className: "avail" },
     el("div", { className: "avail__bar" },
-      data && el(DateField, { className: "flInput avail__from", ariaLabel: "From", value: dayAfter(data.start, from),
+      data && data.start && el(DateField, { className: "flInput avail__from", ariaLabel: "From", value: dayAfter(data.start, from),
         min: data.start, max: dayAfter(data.start, lastStart), onChange: pickDay }),
       el("div", { className: "segmented", role: "radiogroup", "aria-label": "How far ahead" },
         [[14, "2 weeks"], [30, "30 days"], [90, "90 days"]].map(([n, label]) => el("button", { key: n, type: "button", role: "radio", "aria-checked": span === n,
@@ -9984,6 +9987,30 @@ const SETUP_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "S
 // Whole dollars, as every price is: a discount fills a cell with this.
 const discountedRate = (daily, pct) => (Number(pct) > 0 ? Math.round(Number(daily) * (1 - Number(pct) / 100)) : null);
 const setupScreenKey = (op) => `fleetr.setup.screen.${op || ""}`;
+// Where setup picks up when this browser has no record of a screen (its
+// storage cleared, another computer): the first screen whose part of setup
+// the company has neither done nor skipped, from its saved setup (Dec 2). The
+// welcome while nothing is saved; Review and launch once everything is.
+const SETUP_SCREEN_ITEMS = { address: ["branch"], tax: ["branch"], fuel: ["fuel_rate"], classes: ["vehicle_classes"], rates: ["rates"],
+  discounts: ["rates"], dates: ["rates"], protection: ["protection"], contract: ["contract", "acknowledgements"], listing: ["listing"],
+  payments: ["payments"], fleet: ["vehicles"] };
+function setupResumeScreen(items, ctx = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const settled = (keys) => {
+    const found = list.filter((i) => keys.includes(i.key));
+    return found.length === 0 ? null : found.some((i) => i.done || i.skipped);
+  };
+  // The branch item is the address and the tax together: those two screens
+  // also read what setup loads (the address is saved once its map pin is, the
+  // tax once a rate is).
+  const l = ctx.listing || {};
+  const taxes = ctx.taxRow ? (ctx.taxRow.taxes || ctx.taxRow.salesTaxes || []) : [];
+  const own = { address: l.latitude != null && l.longitude != null, tax: Array.isArray(taxes) && taxes.length > 0 };
+  const steps = SETUP_SCREENS.map((x) => (!SETUP_SCREEN_ITEMS[x.key] ? null : own[x.key] ? true : settled(SETUP_SCREEN_ITEMS[x.key])));
+  if (!steps.some((v) => v === true)) return 0;
+  const i = steps.findIndex((v, n) => n > 0 && v === false);
+  return i >= 0 ? i : SETUP_SCREENS.findIndex((x) => x.key === "review");
+}
 
 function GuidedSetup() {
   const { currentUser, setup, refreshSetup, fleet } = React.useContext(AppContext);
@@ -9992,11 +10019,16 @@ function GuidedSetup() {
   const isMobile = useMobile();
   const op = currentUser?.operatorId;
   const location = useLocation();
+  // The screen asked for, else the one this browser last showed, else where
+  // the company's saved setup says it left off (setupResumeScreen).
+  const remembered = React.useRef(false);
   const [at, setAt] = React.useState(() => {
     const asked = new URLSearchParams(location.search).get("screen");
     let k = asked;
     if (!k) { try { k = window.localStorage.getItem(setupScreenKey(op)); } catch (e) { k = null; } }
     const i = SETUP_SCREENS.findIndex((x) => x.key === k);
+    // The welcome is where every visit starts, so it is not a place left off.
+    remembered.current = i > 0;
     return i >= 0 ? i : 0;
   });
   const [dir, setDir] = React.useState(1);
@@ -10049,6 +10081,13 @@ function GuidedSetup() {
     }
   }, [currentUser, op]); // eslint-disable-line react-hooks/exhaustive-deps
   React.useEffect(() => { load(); }, [load]);
+  // No screen remembered: once setup has loaded, pick up where the company's
+  // saved setup left off (only while still on the welcome).
+  React.useEffect(() => {
+    if (remembered.current || !setup || !loaded) return;
+    remembered.current = true;
+    setAt((now) => (now === 0 ? setupResumeScreen(setup.items, ctx) : now));
+  }, [setup, loaded, ctx]);
   // Back from Stripe: ask it where the account stands, then carry on.
   React.useEffect(() => {
     if (!/[?&]stripe=(return|refresh)/.test(window.location.hash)) return;
