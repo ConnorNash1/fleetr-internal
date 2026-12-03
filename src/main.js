@@ -7904,7 +7904,8 @@ function nextVehicleForm(saved, mode, province) {
   return { ...blank, year, make, model, trim: trim || "", vehicleClass, colour, tank: tank || "" };
 }
 
-const vehicleTitle = (f) => [f.year, f.make, f.model].filter(Boolean).join(" ");
+// With the trim (Dec 3), so the line the VIN fills says what it decoded to.
+const vehicleTitle = (f) => [f.year, f.make, f.model, f.trim].filter(Boolean).join(" ");
 
 // Values already used, most used first, then any others given. Case never
 // makes two of the same.
@@ -11928,7 +11929,7 @@ function StripeSection() {
     // Dec 3: the company's own Stripe, in a new tab, once it is connected.
     status.connected && !demoBlocked && el("a", {
       className: "loginBtn stripeDashboardLink", href: "https://dashboard.stripe.com", target: "_blank", rel: "noopener noreferrer",
-      style: { width: "auto", padding: "6px 10px", display: "inline-block", textDecoration: "none", marginLeft: canConnect && !status.chargesEnabled ? "8px" : 0 },
+      style: { width: "auto", padding: "6px 10px", display: "inline-flex", alignItems: "center", justifyContent: "center", textDecoration: "none", marginLeft: canConnect && !status.chargesEnabled ? "8px" : 0 },
     }, "Open Stripe dashboard"),
     el(FieldError, { text: error }),
     status.chargesEnabled && el(CardOnFileSettings),
