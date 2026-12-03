@@ -994,6 +994,9 @@ const ACTION_POLICY = {
   "gas.rate":        { tier: "pin", role: "Exec", label: "Change the post-pay fuel rate" },
   // Tank size is a money input: it is the divisor in every future gas charge.
   "vehicle.tankSize": { tier: "pin", label: "Set tank size" },
+  // Dec 3: money back to the renter's card through Stripe. Whoever can close
+  // a rental can refund (card_refunds.sql); the PIN confirms the amount.
+  "payment.refund":   { tier: "pin", label: "Refund a card payment" },
 
   // Changes who can do what, or ends someone's access. Both are hard to notice
   // after the fact: a quietly promoted account looks exactly like a legitimate
@@ -1595,6 +1598,33 @@ const pinFailureMessage = (result) => {
   return PIN_WRONG_MESSAGE;
 };
 
+// The keyboard in the same tap (Dec 3). iPhone Safari opens the keyboard only
+// for a field focused while the tap that asked for it is still running; the
+// PIN box does not exist yet then, so it waited for a second tap. This
+// focuses a hidden number field at once, in the tap, and the PIN box takes
+// the focus from it as it appears: iOS keeps the keyboard up across the move.
+let pinKeyboardProxy = null;
+function primePinKeyboard() {
+  try {
+    if (typeof document === "undefined" || !document.body) return;
+    if (!pinKeyboardProxy || !pinKeyboardProxy.isConnected) {
+      const el = document.createElement("input");
+      el.type = "text";
+      el.inputMode = "numeric";
+      el.autocomplete = "off";
+      el.tabIndex = -1;
+      el.setAttribute("aria-hidden", "true");
+      el.className = "pinKeyboardProxy";
+      // 16px, so iOS does not zoom in on it.
+      Object.assign(el.style, { position: "fixed", top: "0", left: "0", width: "1px", height: "1px", opacity: "0",
+        border: "0", padding: "0", fontSize: "16px", pointerEvents: "none" });
+      document.body.appendChild(el);
+      pinKeyboardProxy = el;
+    }
+    pinKeyboardProxy.focus({ preventScroll: true });
+  } catch (e) { /* the PIN box focuses itself either way */ }
+}
+
 // Reusable modal that gates any write operation behind the signed-in user's PIN.
 // Rendered by AppProvider; shown via requirePin(fn) from anywhere in the tree.
 function PinConfirmModal({ onConfirm, onCancel, warning, danger }) {
@@ -1608,8 +1638,10 @@ function PinConfirmModal({ onConfirm, onCancel, warning, danger }) {
   const [focused, setFocused] = React.useState(true);
   const inputRef = React.useRef(null);
 
-  React.useEffect(() => {
-    if (inputRef.current) inputRef.current.focus();
+  // As it mounts, so the focus moves from the hidden field primed in the tap
+  // (primePinKeyboard) to the PIN box before anything else can take it.
+  React.useLayoutEffect(() => {
+    if (inputRef.current) inputRef.current.focus({ preventScroll: true });
   }, []);
 
   const handleSubmit = async (e) => {
@@ -2139,6 +2171,8 @@ function AppProvider({ children, currentUser, signOut }) {
   // Private to this provider: everything goes through guardAction so that no
   // action can reach the PIN without also being logged and tiered by policy.
   const requirePin = (fn, auditEntry, prompt) => {
+    // In the tap that asked for the PIN, so iPhone opens the keyboard now.
+    primePinKeyboard();
     pendingFnRef.current = fn;
     pendingAuditRef.current = auditEntry || null;
     setPinPrompt({ warning: prompt?.warning || "", danger: !!prompt?.danger });
@@ -6107,7 +6141,7 @@ function VehicleDetailPage() {
       React.createElement(React.Fragment, null,
         detailRow("Plate", plate.replace(/-/g, "")),
         detailRow("Province / state", vehicle.province),
-        detailRow("Year / make / model", [vehicle.year, vehicle.make, vehicle.model].filter(Boolean).join(" ") || "\u00b7"),
+        detailRow("Year / make / model", [vehicle.year, vehicle.make, vehicle.model, vehicle.trim].filter(Boolean).join(" ") || "\u00b7"),
         detailRow("Colour", vehicle.colour),
         detailRow("VIN", vehicle.vin),
         // Dec 1: the current odometer, as the tile above and Current odometer
@@ -6166,6 +6200,9 @@ function VehicleDetailPage() {
         detailRow("Since last PM", kmSincePm != null
           ? `${Number(toDisplayUnits(kmSincePm, pmUnit)).toLocaleString()} ${pmUnit}`
           : "Not enough data"),
+        detailRow("Next PM due", pmSchedule(vehicle).nextKm != null
+          ? `At ${Number(toDisplayUnits(pmSchedule(vehicle).nextKm, pmUnit)).toLocaleString()} ${pmUnit}`
+          : "Not enough data"),
         React.createElement(
           "div", { className: "vehicleDetailRow" },
           React.createElement("span", { className: "vehicleDetailLabel" }, "PM due"),
@@ -6174,10 +6211,10 @@ function VehicleDetailPage() {
               ? React.createElement("span", { className: "pmDueBadge pmDueBadge--due" },
                   vehicle.status === "PM" ? "DUE NOW" : `DUE NOW (also ${vehicle.status})`)
               : kmUntilPm != null
-                ? React.createElement("span", { className: kmUntilPm <= 0 ? "pmDueBadge pmDueBadge--due" : "pmDueBadge pmDueBadge--ok" },
+                ? React.createElement("span", { className: kmUntilPm <= 0 ? "pmDueBadge pmDueBadge--due" : pmSchedule(vehicle).soon ? "pmDueBadge pmDueBadge--soon" : "pmDueBadge pmDueBadge--ok" },
                     kmUntilPm <= 0
                       ? "DUE NOW"
-                      : `in ${Number(toDisplayUnits(kmUntilPm, pmUnit)).toLocaleString()} ${pmUnit}`)
+                      : `${pmSchedule(vehicle).soon ? "Soon: " : ""}in ${Number(toDisplayUnits(kmUntilPm, pmUnit)).toLocaleString()} ${pmUnit}`)
                 : React.createElement("span", { className: "pmDueBadge" }, "Not enough data")
           )
         ),
@@ -7062,6 +7099,22 @@ const PROVINCE_CODES = PROV_STATE_LIST.filter((p) => p.value !== "All").map((p) 
 
 
 // ─── Preventative Maintenance gating ──────────────────────────────────────────
+// Next PM due (Dec 3): the odometer at the last PM plus the interval, and how
+// far off it is. Soon is within 500 km of it; due is at it or past it (the
+// database flags needsPm then too, fleet_flag_pm_due). Kilometres; null where
+// a figure is missing.
+const PM_SOON_KM = 500;
+function pmSchedule(v) {
+  const last = v && v.lastPmOdometer != null && v.lastPmOdometer !== "" ? Number(v.lastPmOdometer) : null;
+  const every = v && v.pmIntervalKm != null && v.pmIntervalKm !== "" ? Number(v.pmIntervalKm) : null;
+  const odo = v && v.currentOdometer != null && v.currentOdometer !== "" ? Number(v.currentOdometer) : null;
+  if (!Number.isFinite(last) || !Number.isFinite(every) || every <= 0) return { nextKm: null, leftKm: null, soon: false, due: !!(v && v.needsPm) };
+  const nextKm = last + every;
+  const leftKm = Number.isFinite(odo) ? nextKm - odo : null;
+  const due = !!v.needsPm || (leftKm != null && leftKm <= 0);
+  return { nextKm, leftKm, soon: !due && leftKm != null && leftKm <= PM_SOON_KM, due };
+}
+
 // PM is a flag (fleet.needsPm), not a status. A vehicle can be both
 // 'Ready Returns' and PM-due at once, so it shows in both lists after a return.
 //
@@ -7642,6 +7695,7 @@ function FleetVehiclesPage() {
       const noTank = fleet.filter((v) => v.tankSizeLiters == null && !vehicleIsElectric(v));
       const noPm = fleet.filter((v) => v.pmIntervalKm == null);
       const duePm = fleet.filter((v) => v.needsPm);
+      const soonPm = fleet.filter((v) => !v.needsPm && pmSchedule(v).soon);
       const cars = (n) => `${n} vehicle${n === 1 ? "" : "s"}`;
       const them = (n) => (n === 1 ? "it" : "them");
       const lines = [
@@ -7650,6 +7704,7 @@ function FleetVehiclesPage() {
         duePm.length > 0 && ["pmdue", `${cars(duePm.length)} due for maintenance`, duePm.length === 1
           ? ". " + "It keeps its current status until moved on, then switches to PM automatically. Use PM complete on its detail page once serviced."
           : ". " + "They keep their current status until moved on, then switch to PM automatically. Use PM complete on each one's detail page once serviced.", duePm],
+        soonPm.length > 0 && ["pmsoon", `${cars(soonPm.length)} within ${fmtDistance(PM_SOON_KM)} of PM`, ". Plan the service before it is due.", soonPm],
       ].filter(Boolean);
       if (!lines.length) return null;
       return React.createElement("section", { className: "fleetNotes", "aria-label": "Vehicles missing details" },
@@ -7678,6 +7733,7 @@ function FleetVehiclesPage() {
               if (v.status === "Ready Returns") return [v.fileType, raFor(v)?.returnVehicleLocation].filter(Boolean).join(" · ");
               if (v.status === "On Rent") return [v.currentRenter, v.dueBack && `due ${v.dueBack}`].filter(Boolean).join(" · ");
               if (v.needsPm && v.status !== "PM") return "Due for maintenance";
+              if (!v.needsPm && pmSchedule(v).soon) return `PM due within ${fmtDistance(PM_SOON_KM)}`;
               return "";
             };
             const fleetTable = (rows) =>
@@ -7755,7 +7811,10 @@ function FleetVehiclesPage() {
 // The rules, apart from the form so they can be tested on their own. Required:
 // VIN, class, plate, province, odometer and fuel level. Tank size and the PM
 // interval are set afterwards on the vehicle's page, which asks for them.
-const ADD_VEHICLE_BLANK = { vin: "", year: "", make: "", model: "", vehicleClass: "", plate: "", province: "", colour: "", odometer: "", fuelLevel: "" };
+// Dec 3: trim from the VIN too, and tank size, filled from the specs every
+// company shares (vehicle_specs.sql) when that year, make, model and trim has
+// one; staff can change either.
+const ADD_VEHICLE_BLANK = { vin: "", year: "", make: "", model: "", trim: "", vehicleClass: "", plate: "", province: "", colour: "", odometer: "", fuelLevel: "", tank: "" };
 const VIN_BAD_CHECK = "This VIN doesn't look right. Check for a typo.";
 const COMMON_COLOURS = ["White", "Black", "Grey", "Silver", "Blue", "Red"];
 
@@ -7841,8 +7900,8 @@ function vinFromBarcode(text) {
 function nextVehicleForm(saved, mode, province) {
   const blank = { ...ADD_VEHICLE_BLANK, province: province || "" };
   if (mode !== "like" || !saved) return blank;
-  const { year, make, model, vehicleClass, colour } = saved;
-  return { ...blank, year, make, model, vehicleClass, colour };
+  const { year, make, model, trim, vehicleClass, colour, tank } = saved;
+  return { ...blank, year, make, model, trim: trim || "", vehicleClass, colour, tank: tank || "" };
 }
 
 const vehicleTitle = (f) => [f.year, f.make, f.model].filter(Boolean).join(" ");
@@ -7885,7 +7944,7 @@ function readVinDecode(body) {
   const r = body && Array.isArray(body.Results) ? body.Results[0] : null;
   if (!r || !String(r.Make || "").trim()) return null;
   return { year: String(r.ModelYear || "").trim(), make: vehicleMakeWords(r.Make), model: String(r.Model || "").trim(),
-    bodyClass: r.BodyClass || "", vehicleType: r.VehicleType || "" };
+    trim: String(r.Trim || "").trim(), bodyClass: r.BodyClass || "", vehicleType: r.VehicleType || "" };
 }
 async function decodeVin(vin) {
   try {
@@ -8145,7 +8204,7 @@ function AddVehicleForm({ onAdded, stayOnForm }) {
       setDecoding(false);
       if (!found) { setDetailsOpen(true); return; }
       setDetailsOpen(!found.year || !found.model);
-      setForm((p) => ({ ...p, year: found.year || p.year, make: found.make || p.make, model: found.model || p.model }));
+      setForm((p) => ({ ...p, year: found.year || p.year, make: found.make || p.make, model: found.model || p.model, trim: found.trim || p.trim }));
       const name = suggestedClassName(found, companyLists ? companyLists.vehicleClasses : []);
       setSuggested(name);
       if (name) {
@@ -8155,6 +8214,30 @@ function AddVehicleForm({ onAdded, stayOnForm }) {
     });
     return () => { live = false; };
   }, [form.vin, vinOk]);
+
+  // Tank size from the shared specs once year, make and model are known (trim
+  // as well, when there is one). It fills a blank tank size, or one the last
+  // lookup filled; one staff typed is left alone.
+  const tankUnit = fuelUnit() || "L";
+  const [tankFromSpecs, setTankFromSpecs] = React.useState(false);
+  const specKey = [form.year, form.make, form.model, form.trim].map((x) => String(x || "").trim().toLowerCase()).join("|");
+  React.useEffect(() => {
+    if (!/^\d{4}$/.test(String(form.year || "").trim()) || !String(form.make || "").trim() || !String(form.model || "").trim()) return undefined;
+    let live = true;
+    const t = setTimeout(() => {
+      supabase.rpc("vehicle_spec_tank", { p_year: form.year, p_make: form.make, p_model: form.model, p_trim: form.trim || "" })
+        .then(({ data, error }) => {
+          if (!live || error) return;
+          const litres = data == null ? null : Number(data);
+          setForm((p) => {
+            if (p.tank && !tankFromSpecs) return p;
+            return { ...p, tank: litres == null ? (tankFromSpecs ? "" : p.tank) : String(toDisplayUnits(litres, tankUnit)) };
+          });
+          setTankFromSpecs(litres != null);
+        });
+    }, 300);
+    return () => { live = false; clearTimeout(t); };
+  }, [specKey]);
 
   // Across the whole company: staff see only their own branch's vehicles.
   const askTaken = React.useCallback(async (vin, plate) => {
@@ -8180,7 +8263,7 @@ function AddVehicleForm({ onAdded, stayOnForm }) {
 
   const start = (mode, from = saved && saved.form) => {
     setForm(nextVehicleForm(from, mode, branchProvince));
-    setErrors({}); setDamage([]); setDetailsOpen(false); setSuggested(""); setTaken(null); setSaved(null);
+    setErrors({}); setDamage([]); setDetailsOpen(false); setSuggested(""); setTaken(null); setSaved(null); setTankFromSpecs(false);
   };
 
   const save = async (e) => {
@@ -8192,6 +8275,13 @@ function AddVehicleForm({ onAdded, stayOnForm }) {
     setBusy(false);
     if (now) setTaken(now);
     const problems = addVehicleProblems(form, fleet, now || taken);
+    // A tank size, when there is one, passes the same check as the vehicle's page.
+    const tankText = classIsElectric(form.vehicleClass) ? "" : String(form.tank || "").trim();
+    const tankLitres = tankText === "" ? null : toCanonicalUnits(tankText, tankUnit);
+    if (tankText !== "") {
+      const checked = validateFleetNumerics({ tankSizeLiters: tankLitres });
+      if (!checked.ok) problems.tank = checked.error;
+    }
     if (problems.year) setDetailsOpen(true);
     setErrors(problems);
     if (Object.keys(problems).length) {
@@ -8209,8 +8299,11 @@ function AddVehicleForm({ onAdded, stayOnForm }) {
       try {
         const row = {
           plate, vin: normalizeVin(f.vin), make: f.make.trim(), model: f.model.trim(), year: f.year || null,
+          trim: String(f.trim || "").trim() || null,
           vehicleClass: f.vehicleClass, colour: f.colour.trim() || null, province: f.province,
-          tankSizeLiters: null, pmIntervalKm: null, lastPmOdometer: null,
+          // The PM interval comes from the class or the company, and the PM
+          // count starts at this odometer (pm_intervals.sql).
+          tankSizeLiters: tankLitres, pmIntervalKm: null, lastPmOdometer: null,
           currentOdometer: distanceToKm(Number(f.odometer)), currentFuelLevel: f.fuelLevel,
           // Ready to rent (your answer of 2026-11-16): a new company's first
           // renter found no car while the only one was Needs Cleaning.
@@ -8294,6 +8387,7 @@ function AddVehicleForm({ onAdded, stayOnForm }) {
           onChange: (e) => set("year", numberTyped(e.target.value, { digits: 4 })) })),
         group("Make", "addv-make", "make", input("addv-make", "make", { list: "addv-makes" })),
         group("Model", "addv-model", "model", input("addv-model", "model", { list: "addv-models" })),
+        group("Trim", "addv-trim", "trim", input("addv-trim", "trim", { maxLength: 60 })),
         remembered("addv-makes", rememberedValues((fleet || []).map((v) => v.make))),
         remembered("addv-models", rememberedValues(madeModels.map((v) => v.model))))),
 
@@ -8316,6 +8410,11 @@ function AddVehicleForm({ onAdded, stayOnForm }) {
     group("Colour", "addv-colour", "colour", el(React.Fragment, null,
       input("addv-colour", "colour", { list: "addv-colours" }),
       remembered("addv-colours", rememberedValues((fleet || []).map((v) => v.colour), COMMON_COLOURS))), true),
+
+    !classIsElectric(form.vehicleClass) && group(`Tank size (${tankUnit})`, "addv-tank", "tank", el(React.Fragment, null,
+      input("addv-tank", "tank", { inputMode: "decimal", maxLength: 5,
+        onChange: (e) => { setTankFromSpecs(false); set("tank", String(e.target.value).replace(/[^\d.]/g, "").slice(0, 5)); } }),
+      tankFromSpecs && el("span", { className: "addV__hint" }, "From the specs for this model. Change it if yours differs."))),
 
     group(`Odometer (${distanceUnit()})`, "addv-odometer", "odometer", input("addv-odometer", "odometer", { inputMode: "numeric", maxLength: 7,
       onChange: (e) => set("odometer", numberTyped(e.target.value, { digits: 7 })) })),
@@ -11380,6 +11479,63 @@ function closeCardDone(out) {
     ? `${money(out.captured)} was charged from the hold, but ${name} was declined for the other ${money(owing)}. It is in Needs you. ${money(owing)} is still owing: send the renter a payment link.`
     : `${name} was declined${owing > 0 ? ` for ${money(owing)}` : ""}. It is in Needs you. ${owing > 0 ? `${money(owing)} is still owing: send the renter a payment link.` : ""}`.trim() };
 }
+// Refund on a card payment (Dec 3): all of what is left, or part, confirmed
+// with the PIN, refunded through Stripe by the Worker (cardRefund), which
+// returns fleetr's fee in proportion as a Stripe dashboard refund does.
+function CardRefundControl({ agreementId, resCode, payment, onDone }) {
+  const { guardAction } = React.useContext(AppContext);
+  const el = React.createElement;
+  const paid = parseFloat(payment.amount) || 0;
+  const refunded = parseFloat(payment.refunded) || 0;
+  const left = Math.max(0, Math.round((paid - refunded) * 100) / 100);
+  const [open, setOpen] = React.useState(false);
+  const [amount, setAmount] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  const [msg, setMsg] = React.useState({ bad: false, text: "" });
+  if (!agreementId || !payment.stripePaymentIntent || left <= 0) {
+    return msg.text ? el("p", { className: msg.bad ? "loginError" : "closeRentalHint", role: "status" }, msg.text) : null;
+  }
+  const typed = String(amount).trim();
+  const value = typed === "" ? null : Number(typed);
+  const bad = value == null || !Number.isFinite(value) || value <= 0 || Math.round(value * 100) > Math.round(left * 100);
+  const card = payment.last4 ? `the card ending in ${payment.last4}` : "the card";
+  const REASONS = { too_much: "That is more than is left to refund.", not_allowed: "Only staff who can close rentals can refund.",
+    not_connected: "Stripe is not connected.", demo: "The demo company refunds only in test mode.", refund_failed: "Stripe did not make the refund." };
+  const refund = () => {
+    if (bad || busy) return;
+    const cents = Math.round(value * 100);
+    guardAction("payment.refund", async () => {
+      setBusy(true); setMsg({ bad: false, text: "" });
+      try {
+        const out = await stripeCallAnswer("refund", { agreementId, intent: payment.stripePaymentIntent, amount: cents / 100 });
+        if (!out.ok) { setMsg({ bad: true, text: REASONS[out.reason] || out.message || "The refund did not go through. Try again." }); throw new Error(out.reason || "refund refused"); }
+        setMsg({ bad: false, text: `${staffMoney(cents / 100)} refunded to ${card}.` });
+        setOpen(false); setAmount("");
+        if (onDone) await onDone();
+      } finally {
+        setBusy(false);
+      }
+    }, { tableName: "rental_agreements", recordId: resCode || agreementId,
+      description: `Refunded ${staffMoney(cents / 100)} of a card payment (${payment.stripePaymentIntent}).`,
+      warning: `Refund ${staffMoney(cents / 100)} to ${card}?`, danger: true });
+  };
+  return el("div", { className: "cardRefund" },
+    !open && el("button", { type: "button", className: "addV__mini cardRefund__open", onClick: () => { setOpen(true); setAmount(left.toFixed(2)); setMsg({ bad: false, text: "" }); } }, "Refund"),
+    open && el("div", { className: "cardRefund__form" },
+      el("label", { className: "resFormLabel", htmlFor: `refund-${payment.stripePaymentIntent}` }, "Amount to refund"),
+      el("div", { className: "cardRefund__row" },
+        el("div", { className: "btDollarWrap paymentAmtWrap" },
+          el("span", { className: "btDollarPrefix" }, "$"),
+          el("input", { id: `refund-${payment.stripePaymentIntent}`, className: "resFormInput btDollarInput", inputMode: "decimal", maxLength: 9,
+            value: amount, disabled: busy, "aria-invalid": typed !== "" && bad ? true : undefined,
+            onChange: (e) => setAmount(numberTyped(e.target.value, { digits: 6, decimals: 2 })) })),
+        el(Button, { onClick: refund, disabled: bad, loading: busy, variant: "danger" }, bad ? "Refund" : `Refund ${staffMoney(value)}`),
+        el("button", { type: "button", className: "addV__mini", disabled: busy, onClick: () => setOpen(false) }, "Cancel")),
+      el("p", { className: "closeRentalHint" }, `Up to ${staffMoney(left)}. fleetr's fee on what is refunded goes back to you, as for a refund in Stripe.`),
+      typed !== "" && bad && el(FieldError, { text: Math.round((value || 0) * 100) > Math.round(left * 100) ? REASONS.too_much : "Enter an amount above $0." })),
+    msg.text && el("p", { className: msg.bad ? "loginError" : "closeRentalHint", role: "status" }, msg.text));
+}
+
 // A Stripe payment's line in the payments list (Nov 30): one captured from a
 // card hold or charged to the saved card says so; one paid through a link
 // is paid online, as before. holds: card_on_file_for's, with their intents.
@@ -11507,6 +11663,104 @@ function AgentSettings() {
     el("label", { className: "cardSettings__toggle" },
       el("input", { type: "checkbox", checked: !!feed.enabled, disabled: busy, onChange: flip }),
       el("span", null, el("strong", null, feed.enabled ? "On" : "Off"), el("small", null, "In testing with demo companies."))),
+    msg && el("p", { className: "closeRentalHint", role: "status" }, msg));
+}
+
+// PM intervals (Dec 3, pm_intervals.sql in fleetr-infra): the company default,
+// 8,000 km to start, and an optional one per class. Vehicles added from then
+// on get their class's, or the default; each vehicle's own can still be
+// changed on its page. In the company's distance unit, kept in km.
+function PmIntervalSettings() {
+  const el = React.createElement;
+  const unit = distanceUnit() || "km";
+  const [d, setD] = React.useState(null);
+  const [draft, setDraft] = React.useState({});
+  const [busy, setBusy] = React.useState("");
+  const [msg, setMsg] = React.useState({ at: "", text: "" });
+  const load = React.useCallback(() => supabase.rpc("pm_interval_settings").then(({ data }) => {
+    if (!data || !data.ok) { setD({ failed: true }); return; }
+    setD(data);
+    const shown = (km) => (km == null ? "" : String(toDisplayUnits(Number(km), unit)));
+    setDraft({ default: shown(data.defaultKm), ...Object.fromEntries((data.classes || []).map((c) => [c.id, shown(c.pmIntervalKm)])) });
+  }), [unit]);
+  React.useEffect(() => { load(); }, [load]);
+  if (!d) return null;
+  if (d.failed) return el("p", { className: "closeRentalHint" }, "PM intervals could not be loaded. Try again.");
+  const save = async (at, call, args) => {
+    setBusy(at); setMsg({ at: "", text: "" });
+    const { data, error } = await supabase.rpc(call, args);
+    setBusy("");
+    if (error || !data || !data.ok) {
+      setMsg({ at, text: data && data.reason === "bad_km" ? `Enter a distance above 0 and up to ${fmtDistance(100000)}.`
+        : data && data.reason === "exec_only" ? "Only an Exec can change this." : "That did not save. Try again." });
+      return;
+    }
+    setMsg({ at, text: "Saved." });
+    load();
+  };
+  const km = (text) => (String(text).trim() === "" ? null : toCanonicalUnits(String(text).trim(), unit));
+  const field = (id, value, placeholder, onSave, label) => el("input", {
+    id, className: "flInput", inputMode: "numeric", maxLength: 6, value, placeholder, disabled: !d.canChange || !!busy, "aria-label": label,
+    style: { maxWidth: "120px" },
+    onChange: (e) => setDraft((p) => ({ ...p, [id.replace(/^pm-/, "")]: numberTyped(e.target.value, { digits: 6 }) })),
+    onBlur: onSave, onKeyDown: (e) => { if (e.key === "Enter") e.target.blur(); } });
+  return el("div", { className: "lowWarn pmIntervals" },
+    el("h3", { className: "lowWarn__title" }, "Preventative maintenance"),
+    el("p", { className: "closeRentalHint" }, "Every vehicle you add needs PM after this distance, unless its class has its own. Change one vehicle's on its page."),
+    el(Field, { label: `Default PM interval (${unit})`, htmlFor: "pm-default", error: msg.at === "default" && msg.text !== "Saved." ? msg.text : "" },
+      field("pm-default", draft.default ?? "", "", () => {
+        const v = km(draft.default ?? "");
+        if (v == null || v === Number(d.defaultKm)) return;
+        save("default", "set_pm_interval_default", { p_km: v });
+      }, `Default PM interval in ${unit}`)),
+    (d.classes || []).length > 0 && el("table", { className: "dashboardTable", style: { maxWidth: "420px" } },
+      el("thead", null, el("tr", null, el("th", null, "Class"), el("th", null, `PM every (${unit})`))),
+      el("tbody", null, d.classes.map((c) => el("tr", { key: c.id },
+        el("td", { style: { fontWeight: 600 } }, c.name),
+        el("td", null,
+          field(`pm-${c.id}`, draft[c.id] ?? "", "Default", () => {
+            const v = km(draft[c.id] ?? "");
+            if (v === (c.pmIntervalKm == null ? null : Number(c.pmIntervalKm))) return;
+            save(c.id, "set_class_pm_interval", { p_class_id: c.id, p_km: v });
+          }, `${c.name} PM interval in ${unit}`),
+          msg.at === c.id && msg.text !== "Saved." && el(FieldError, { text: msg.text })))))),
+    msg.text === "Saved." && el("p", { className: "closeRentalHint", role: "status" }, "Saved."));
+}
+
+// Ask renters for their own insurance (Dec 3, renter_insurance_setting.sql in
+// fleetr-infra): off to start. On, a renter who declines the company's
+// protection at check-in is asked for their insurer and policy number or a
+// photo of their card. An Exec changes it; it saves as it is switched.
+function RenterInsuranceSetting() {
+  const { currentUser } = React.useContext(AppContext);
+  const el = React.createElement;
+  const [s, setS] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [msg, setMsg] = React.useState("");
+  React.useEffect(() => {
+    let live = true;
+    supabase.rpc("my_renter_insurance_setting").then(({ data }) => {
+      if (live) setS(data && data.ok ? { on: !!data.on, canChange: !!data.canChange } : { on: false, canChange: false, failed: true });
+    });
+    return () => { live = false; };
+  }, [currentUser?.operatorId]);
+  if (!s) return null;
+  const flip = async (on) => {
+    setBusy(true); setMsg("");
+    const { data, error } = await supabase.rpc("set_renter_insurance_setting", { p_on: on });
+    setBusy(false);
+    if (error || !data || !data.ok) { setMsg(data && data.reason === "exec_only" ? "Only an Exec can change this." : "That did not save. Try again."); return; }
+    setS({ ...s, on: !!data.on }); setMsg("Saved.");
+  };
+  return el("div", { className: "cardSettings renterInsurance" },
+    el("h4", { className: "cardSettings__title" }, "Ask renters for their own insurance"),
+    el("label", { className: "cardSettings__toggle" },
+      el("input", { type: "checkbox", checked: s.on, disabled: busy || !s.canChange, onChange: (e) => flip(e.target.checked) }),
+      el("span", null, el("strong", null, s.on ? "On" : "Off"),
+        el("small", null, s.on
+          ? "A renter who declines your protection at check-in gives their insurer and policy number, or a photo of their insurance card."
+          : "Renters are never asked for their own insurance at check-in."))),
+    s.failed && el("p", { className: "closeRentalHint", role: "status" }, "This setting could not be loaded. Try again."),
     msg && el("p", { className: "closeRentalHint", role: "status" }, msg));
 }
 
@@ -11671,6 +11925,11 @@ function StripeSection() {
     canConnect && !status.chargesEnabled && el("button", {
       type: "button", className: "loginBtn", style: { width: "auto", padding: "6px 10px" }, disabled: busy, onClick: connect,
     }, busy ? "Opening Stripe…" : status.connected ? "Finish Stripe setup" : "Connect Stripe"),
+    // Dec 3: the company's own Stripe, in a new tab, once it is connected.
+    status.connected && !demoBlocked && el("a", {
+      className: "loginBtn stripeDashboardLink", href: "https://dashboard.stripe.com", target: "_blank", rel: "noopener noreferrer",
+      style: { width: "auto", padding: "6px 10px", display: "inline-block", textDecoration: "none", marginLeft: canConnect && !status.chargesEnabled ? "8px" : 0 },
+    }, "Open Stripe dashboard"),
     el(FieldError, { text: error }),
     status.chargesEnabled && el(CardOnFileSettings),
     el(AgentSettings));
@@ -15053,7 +15312,8 @@ function CompanyListsSections({ branches, layout, onChanged, openSections, ownIn
       isFeatureEnabled("fleet_notifications") && roleAtLeast(currentUser?.role, "Exec") && activeClasses.length > 0 && el("div", { className: "lowWarn" },
         el("h3", { className: "lowWarn__title" }, "Low availability warnings"),
         el(LowWarningsForm, { classes: activeClasses, busy, errAt,
-          onSave: (entry, below) => act(`classes:low:${entry.id}`, "set_class_low_warning", { p_class_id: entry.id, p_below: below }) }))),
+          onSave: (entry, below) => act(`classes:low:${entry.id}`, "set_class_low_warning", { p_class_id: entry.id, p_below: below }) })),
+      activeClasses.length > 0 && el(PmIntervalSettings)),
 
     // ── Sources ──
     sources: section("Sources",
@@ -15318,6 +15578,7 @@ function CompanyListsSections({ branches, layout, onChanged, openSections, ownIn
     // ── Protection products ──
     // A card for each product, one open at a time.
     protection: section("Protection products", null, "protection",
+      el(RenterInsuranceSetting),
       protectionProducts.map((pr, i) => {
         const isOpen = openProduct === pr.id;
         const key = `protection_product:${pr.id}`;
@@ -21483,7 +21744,11 @@ function CustomerPageView({ onDiscard }) {
     if (!server) return;
     setPayments((prev) => {
       const have = new Set(prev.map((x) => x.stripePaymentIntent).filter(Boolean));
-      return [...prev, ...server.filter((x) => x.stripePaymentIntent && !have.has(x.stripePaymentIntent))];
+      // Dec 3: a Stripe payment already shown takes the server's copy too, so a
+      // refund made just now shows on it.
+      const byIntent = new Map(server.filter((x) => x.stripePaymentIntent).map((x) => [x.stripePaymentIntent, x]));
+      return [...prev.map((x) => (x.stripePaymentIntent && byIntent.has(x.stripePaymentIntent) ? byIntent.get(x.stripePaymentIntent) : x)),
+        ...server.filter((x) => x.stripePaymentIntent && !have.has(x.stripePaymentIntent))];
     });
     setRentalAgreements((prev) => prev.map((x) => (x.id === ra.id ? { ...x, payments: server } : x)));
   }, [ra?.id]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -22318,7 +22583,8 @@ function CustomerPageView({ onDiscard }) {
               // Paid through a Stripe payment link: kept as Stripe recorded it.
               ? React.createElement("div", { key: p.id, className: "paymentRow" },
                   React.createElement("div", { className: "paymentDisplay" },
-                    fmtPayment(p) + (btSrcCat !== "Retail" ? ` · ${p.paidBy || "Bill-To"}` : "")))
+                    fmtPayment(p) + (btSrcCat !== "Retail" ? ` · ${p.paidBy || "Bill-To"}` : "")),
+                  React.createElement(CardRefundControl, { agreementId: ra?.id, resCode, payment: p, onDone: refreshPayments }))
               : React.createElement("div", { key: p.id, className: "paymentRow" },
                 React.createElement("div", { className: "paymentDisplay" }, fmtPayment(p)),
                 React.createElement("div", { className: "paymentFields" },
@@ -25533,7 +25799,8 @@ input[aria-invalid="true"], select[aria-invalid="true"], textarea[aria-invalid="
 .addV__vinFoot .addV__mini{ margin-right: auto; }
 .addV__summary{ display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 16px; font-weight: 600; color: #1F1E1D; }
 .addV__skel{ display: block; height: 22px; width: 60%; border-radius: 6px; }
-.addV__three{ display: grid; grid-template-columns: 110px minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.addV__three{ display: grid; grid-template-columns: 110px minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.8fr); gap: 12px; }
+.addV__hint{ display: block; margin-top: 4px; font-size: 0.8125rem; color: var(--fl-ink-55, #6b6a67); }
 .addV__mini, .miniBtn{
   display: inline-flex; align-items: center; min-height: 34px; padding: 0 12px; border: 1px solid #E3E2DE; border-radius: 8px;
   background: #F9F9F7; color: #1F1E1D; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
@@ -26269,6 +26536,14 @@ select.resFormInput.avail__pick{ width: auto; max-width: 100%; font-size: 16px; 
 }
 .pmDueBadge--ok  { background: #d1fae5; color: #065f46; }
 .pmDueBadge--due { background: #ede9fe; color: #4c1d95; }
+/* Dec 3: within 500 km of the next PM. */
+.pmDueBadge--soon { background: #fef3c7; color: #92400e; }
+/* Dec 3: Refund on a card payment. */
+.cardRefund{ margin-top: var(--fl-space-2); }
+.cardRefund__form{ display: grid; gap: var(--fl-space-2); max-width: 520px; }
+.cardRefund__row{ display: flex; flex-wrap: wrap; align-items: center; gap: var(--fl-space-2); }
+.cardRefund__row .paymentAmtWrap{ max-width: 160px; }
+.pmIntervals{ margin-top: var(--fl-space-5); }
 
 .pmCompleteBtn {
   border: 1.5px solid #7b5ea7;
@@ -28344,6 +28619,8 @@ textarea:not([readonly]):focus{ outline: none; border-color: #F4845F; }
 .cardSettings{ display: grid; gap: var(--fl-space-3); margin-top: var(--fl-space-5); padding-top: var(--fl-space-5); border-top: 1px solid var(--fl-line-soft); }
 .cardSettings__title{ margin: 0; font-size: var(--fl-text-base); font-weight: 600; }
 .cardSettings__toggle{ display: flex; align-items: flex-start; gap: var(--fl-space-3); cursor: pointer; }
+/* Ask renters for their own insurance: first in Protection products, so no rule above it. */
+.renterInsurance{ margin-top: 0; padding-top: 0; border-top: 0; margin-bottom: var(--fl-space-5); }
 .cardSettings__toggle input{ margin-top: 3px; }
 .cardSettings__toggle span{ display: grid; gap: 2px; }
 .cardSettings__toggle small{ color: var(--fl-ink-3); font-size: var(--fl-text-sm); line-height: 1.45; }
