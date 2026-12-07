@@ -11330,6 +11330,12 @@ function CompanyPage() {
         current: false, open: !!openSteps.invoicing, onToggle: () => setOpenSteps((o) => ({ ...o, invoicing: !o.invoicing })),
         busy: stepBusy, showState: false,
       }, el(InvoicingSection)),
+      // An Exec downloads all of the company's data (data_export.sql).
+      isExec && el(CompanyStep, {
+        key: "export", id: "company-step-export", stepKey: "export", n: null, title: "Export my data", state: "done",
+        current: false, open: !!openSteps.export, onToggle: () => setOpenSteps((o) => ({ ...o, export: !o.export })),
+        busy: stepBusy, showState: false,
+      }, el(ExportDataSection)),
       // Exec and Admin: the costs Profit per car counts (rental-profit).
       el(CompanyStep, {
         key: "costs", id: "company-step-costs", stepKey: "costs", n: null, title: "Costs for profit per car", state: "done",
@@ -11396,6 +11402,135 @@ function InvoicingSection() {
                 onClick: () => run(src.id, supabase.rpc("set_source_invoice_email", { p_source_id: src.id, p_email: value })) },
                 busy === src.id ? "Saving…" : "Save")));
           }))),
+    el(FieldError, { text: error }));
+}
+
+// ─── Export my data ──────────────────────────────────────────────────────────
+// An Exec downloads everything the company has in fleetr: one CSV a data set,
+// in one .zip. The database reads and words the rows, under its own row-level
+// security, one page of one data set at one branch at a time, and writes the
+// audit entry before anything is read (data_export.sql in fleetr-infra). The
+// .zip is put together here, so nothing is kept anywhere else.
+const EXPORT_REASONS = {
+  exec_only: "Only an Exec can export the company's data.",
+  not_logged: "The export could not be recorded in the audit log, so it did not start. Try again.",
+  branch_not_found: "A branch could not be read. Reload the page and try again.",
+};
+const EXPORT_LABELS = {
+  renters: "renters", reservations: "reservations", agreements: "rental agreements", charges: "charges",
+  payments: "payments and refunds", vehicles: "vehicles", damage_claims: "damage claims", gas_collections: "gas collections",
+  branches: "branches", staff: "staff",
+};
+
+// One CSV value. A value a spreadsheet would run as a formula (=, @, or a + or
+// - that is not a number) starts with an apostrophe, so opening the file never
+// runs anything a renter typed.
+function exportCsvValue(v) {
+  let s = v == null ? "" : String(v);
+  if (/^[=@\t\r]/.test(s) || (/^[+-]/.test(s) && !/^[+-]?\d[\d\s().-]*$/.test(s))) s = `'${s}`;
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+function exportCsv(columns, rows) {
+  // The byte order mark tells Excel the file is UTF-8 (accents in names).
+  return "﻿" + [columns, ...rows].map((r) => r.map(exportCsvValue).join(",")).join("\r\n") + "\r\n";
+}
+
+// A .zip of the files as they are (stored, not compressed), which every
+// computer opens without anything extra. files: [{ name, text }]. A Blob.
+const EXPORT_CRC = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t;
+})();
+function exportCrc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = EXPORT_CRC[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function exportZip(files, when = new Date()) {
+  const enc = new TextEncoder();
+  const dosTime = (when.getHours() << 11) | (when.getMinutes() << 5) | Math.floor(when.getSeconds() / 2);
+  const dosDate = ((when.getFullYear() - 1980) << 9) | ((when.getMonth() + 1) << 5) | when.getDate();
+  const parts = [], central = [];
+  let offset = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name), data = enc.encode(f.text), crc = exportCrc32(data);
+    const head = new DataView(new ArrayBuffer(30));
+    head.setUint32(0, 0x04034b50, true); head.setUint16(4, 20, true); head.setUint16(6, 0x0800, true); head.setUint16(8, 0, true);
+    head.setUint16(10, dosTime, true); head.setUint16(12, dosDate, true); head.setUint32(14, crc, true);
+    head.setUint32(18, data.length, true); head.setUint32(22, data.length, true); head.setUint16(26, name.length, true); head.setUint16(28, 0, true);
+    parts.push(head, name, data);
+    const dir = new DataView(new ArrayBuffer(46));
+    dir.setUint32(0, 0x02014b50, true); dir.setUint16(4, 20, true); dir.setUint16(6, 20, true); dir.setUint16(8, 0x0800, true); dir.setUint16(10, 0, true);
+    dir.setUint16(12, dosTime, true); dir.setUint16(14, dosDate, true); dir.setUint32(16, crc, true);
+    dir.setUint32(20, data.length, true); dir.setUint32(24, data.length, true); dir.setUint16(28, name.length, true);
+    dir.setUint32(42, offset, true);
+    central.push(dir, name);
+    offset += 30 + name.length + data.length;
+  }
+  const size = central.reduce((n, p) => n + p.byteLength, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+  end.setUint32(12, size, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end], { type: "application/zip" });
+}
+
+function ExportDataSection() {
+  const el = React.createElement;
+  const [busy, setBusy] = React.useState(false);
+  const [step, setStep] = React.useState("");
+  const [error, setError] = React.useState("");
+  const [done, setDone] = React.useState("");
+  const run = async () => {
+    setBusy(true); setError(""); setDone(""); setStep("Starting…");
+    try {
+      const { data: start, error: err } = await supabase.rpc("data_export_start");
+      if (err || !start || !start.ok) throw new Error(EXPORT_REASONS[start && start.reason] || "The export could not start. Try again.");
+      const files = [];
+      for (const [i, set] of start.sets.entries()) {
+        const branches = set.scope === "company" ? [null] : start.branches;
+        let columns = null;
+        const rows = [];
+        for (const b of branches) {
+          for (let offset = 0; ;) {
+            setStep(`Reading ${EXPORT_LABELS[set.key] || set.key}${b ? ` at ${b.name}` : ""}, file ${i + 1} of ${start.sets.length}…`);
+            const { data: page, error: pageErr } = await supabase.rpc("data_export_page",
+              { p_set: set.key, p_location: b ? b.id : null, p_offset: offset, p_limit: 500 });
+            if (pageErr || !page || !page.ok) throw new Error(EXPORT_REASONS[page && page.reason] || "Part of the export could not be read. Try again.");
+            columns = page.columns;
+            rows.push(...page.rows);
+            offset += page.rows.length;
+            if (!page.more) break;
+          }
+        }
+        files.push({ name: set.file, text: exportCsv(columns || [], rows), count: rows.length });
+      }
+      setStep("Making the .zip…");
+      const today = new Date().toLocaleDateString("en-CA");
+      const slug = String(start.company || "company").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "company";
+      const url = URL.createObjectURL(exportZip(files));
+      const a = document.createElement("a");
+      a.href = url; a.download = `fleetr-export-${slug}-${today}.zip`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      const total = files.reduce((n, f) => n + f.count, 0);
+      setDone(`Downloaded ${files.length} files with ${total.toLocaleString("en-CA")} rows in all.`);
+    } catch (e) {
+      setError(e.message || "The export could not finish. Try again.");
+    }
+    setBusy(false); setStep("");
+  };
+  return el(React.Fragment, null,
+    el("p", { style: { opacity: 0.8, fontSize: "0.9rem" } },
+      "Download everything your company has in fleetr as CSV files in one .zip: renters, reservations, rental agreements and their charges, "
+      + "payments and refunds, vehicles, damage claims, gas collections, branches and staff. Dates are in each branch's own time and money is in dollars."),
+    el("p", { className: "closeRentalHint" },
+      "Renter details deleted after a year are not in it. Staff come with their names, roles and emails only. Each export is recorded in the audit log."),
+    el("div", { className: "closeRentalActions" },
+      el("button", { type: "button", className: "resModalSubmit", disabled: busy, onClick: run, style: { width: "auto" } },
+        busy ? "Exporting…" : "Download .zip")),
+    busy && step && el("p", { className: "closeRentalHint", role: "status" }, step),
+    done && el("p", { className: "closeRentalHint", role: "status" }, done),
     el(FieldError, { text: error }));
 }
 
